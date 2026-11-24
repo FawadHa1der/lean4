@@ -4,7 +4,7 @@
 # and the JS export contract, which they compare with the gate's copy: the paths
 # are the sparse checkout's); minutes, not the hours of Lean's own CI.
 # Node built-ins only: no install step (the native-symbol table's generator tests
-# run python3, which the runner has).
+# and mathlib-select.py's tests run python3, which the runner has).
 name: lean4-wasm64 package
 
 on:

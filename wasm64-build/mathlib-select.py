@@ -50,10 +50,13 @@ def source_of(mod):
     return None, None
 
 
-def strip_comments(text):
-    # Lean block comments NEST (a module doc may quote a whole `/- … -/` header,
-    # "import statements*" included), so a flag is not enough: count depth.
-    res, i, depth, n = [], 0, 0, len(text)
+def tokens(text):
+    """The whitespace-separated words of `text` outside comments, lazily: a
+    caller that stops at the end of the header never scans the body.
+    Lean block comments NEST (a module doc may quote a whole `/- … -/` header,
+    "import statements*" included), so a flag is not enough: count depth.
+    Removing a comment joins the text on either side, as it always did here."""
+    i, depth, n, word = 0, 0, len(text), []
     while i < n:
         two = text[i:i + 2]
         if two == "/-":
@@ -64,33 +67,49 @@ def strip_comments(text):
             i += 1
         elif two == "--":
             j = text.find("\n", i); i = n if j < 0 else j
+        elif text[i].isspace():
+            if word:
+                yield "".join(word); word = []
+            i += 1
         else:
-            res.append(text[i]); i += 1
-    return "".join(res)
+            word.append(text[i]); i += 1
+    if word:
+        yield "".join(word)
+
+
+def parse_header(text):
+    """([imports], prelude?, deprecated_module?) — header grammar:
+    [module] [prelude] ([public|private] [meta] import [all] Name)*"""
+    toks = tokens(text)
+    t, mods, prelude = next(toks, None), [], False
+    while t is not None:
+        if t == "module":
+            t = next(toks, None)
+        elif t == "prelude":
+            prelude = True; t = next(toks, None)
+        elif t in ("public", "private", "meta"):
+            t = next(toks, None)
+        elif t == "import":
+            t = next(toks, None)
+            if t == "all":
+                t = next(toks, None)
+            if t is not None:
+                mods.append(t); t = next(toks, None)
+        else:
+            break
+    return mods, prelude, t == "deprecated_module"
+
+
+def read_source(path):
+    # The whole file: a header has no size limit (Mathlib.lean's runs to about
+    # 476 KB, Mathlib/Tactic.lean's to about 19.5 KB). A fixed-size read cut a
+    # module name in two, or silently dropped every import past the cut.
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
 
 
 def header(path):
-    """([imports], prelude?, deprecated_module?) — header grammar:
-    [module] [prelude] ([public|private] [meta] import [all] Name)*"""
-    toks = strip_comments(open(path, encoding="utf-8", errors="replace").read(20000)).split()
-    mods, i, prelude = [], 0, False
-    while i < len(toks):
-        t = toks[i]
-        if t == "module":
-            i += 1
-        elif t == "prelude":
-            prelude = True; i += 1
-        elif t in ("public", "private", "meta"):
-            i += 1
-        elif t == "import":
-            i += 1
-            if i < len(toks) and toks[i] == "all":
-                i += 1
-            if i < len(toks):
-                mods.append(toks[i]); i += 1
-        else:
-            break
-    return mods, prelude, (i < len(toks) and toks[i] == "deprecated_module")
+    return parse_header(read_source(path))
 
 
 def closure(start):
@@ -126,10 +145,10 @@ def all_shims():
                 if not f.endswith(".lean"):
                     continue
                 p = os.path.join(r, f)
-                with open(p, encoding="utf-8", errors="replace") as fh:
-                    if "deprecated_module" not in fh.read(20000):
-                        continue
-                imps, _, dep = header(p)
+                text = read_source(p)
+                if "deprecated_module" not in text:
+                    continue
+                imps, _, dep = parse_header(text)
                 if dep:
                     mod = os.path.relpath(p, src)[:-5].replace("/", ".")
                     if source_of(mod)[0] == p:        # not shadowed by an earlier origin
