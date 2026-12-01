@@ -5,7 +5,8 @@
 //  1. numBits smoke      — #eval System.Platform.numBits must print 64
 //  2. proof smoke        — a kernel-checked rfl example, exit 0
 //  3. error smoke        — a false proof must produce a positioned error
-//  4. the persistent path, module semantics (0034), the task-manager storm (0035),
+//  4. the persistent path, module semantics (0034), the task-manager storm (0035), thread creation at
+//     a 1 GiB heap ceiling (0049: no thread on a NULL block, the documented panic, the 0039 table intact),
 //     deep recursion at a browser's stack (0036; its errors' LSP code, 0044), and async elaboration through
 //     lean_wasm_compile (0037: every message of an Elab.async declaration reported once)
 //  5. THE PARSE GATE     — garbage input must produce >=1 error diagnostic
@@ -43,7 +44,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSeed, pthreadPool, staticChecks } from "./runtime-contract.mjs";
 
 // The runner harnesses live alongside this gate (self-contained build dir).
@@ -128,6 +129,8 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 const PINNED = {
   LEAN4_WASM64_CWD: "", LEAN4_WASM64_PTHREAD_STACK_MB: "",
   LEAN_WASM_STACK_PROBE_SLOTS: "", LEAN_WASM_PARKED_DEDICATED: "", LEAN_WASM_SYMTAB_TRACE: "",
+  // the storm cell sets it; on the 0049 cell's run, node-runner's wrapper would capture the preload's
+  QED64_COUNT_PTHREADS: "",
 };
 // 0039's G7: every run traces the native-symbol lookups that miss a `lean_*` name (none may: the
 // interpreter never asks for a C runtime function by name) unless a check traces more. Runtimes
@@ -381,6 +384,55 @@ const parked = await stormRun({ LEAN_WASM_PARKED_DEDICATED: "8" }, "parking 8");
 gate(!!parked.ok && !!parked.created && Number(parked.created[1]) * 4 <= Number(parked.ok[1]),
   "[parking 8] dedicated tasks reuse parked threads (at most 1 pthread created per 4 dedicated tasks)",
   parked.created ? `${parked.created[1]} pthreads created for ${parked.ok ? parked.ok[1] : "?"} dedicated tasks` : "pthread count unavailable");
+// THREAD CREATION AT THE HEAP CEILING (patch 0049, PATCHES.md). Emscripten's pthread_create took a
+// new thread's ~8 MiB block (stack, TLS, struct) from malloc unchecked: at a heap ceiling it zeroed
+// [0, 9726) (0039's table header among it), started the thread with its struct at address 0 and
+// returned 0, on every runtime up to e4ef493. Since 0049 the image's libc returns EAGAIN and
+// thread.cpp panics "out of memory". The W1 heavy pass's M1 harness: probes/thread-cap.preload.mjs
+// (node --import; it acts on the main thread only) caps the Memory the glue creates at 1 GiB, wraps
+// the glue's spawnThread (S6 checks the glue has one), reads the table's count through
+// lean_wasm_symtab_stats(8) (never a fixed address) and the null page; probes/thread-cap.lean
+// starts 48 dedicated tasks, one every 20 ms, each holding its thread for 6 s, so the later creations
+// meet the cap (e4ef493 starts `lean --run` at ~793 MiB, and its 25th creation got the first NULL
+// block). The CLI does not exit after one panic (EMBED-RUNTIME.md §3.5): the preload ends the run 2 s
+// after it, and prints its SUMMARY at any end. Negative control: e4ef493 (NULL blocks from the 25th
+// creation, a trap 83-155 ms later, the table count 0).
+const CAP_MB = 1024, CAP_TASKS = 48;
+const capDir = mkTemp("lean4-wasm64-gate-cap-");
+let capRun;
+try {
+  fs.writeFileSync(path.join(capDir, "thread-cap.lean"), readProbe("thread-cap.lean"));
+  capRun = await runChild([STACK, "--import", pathToFileURL(path.join(probes, "thread-cap.preload.mjs")).href, runner,
+    "--artifact", artifact, "--work", capDir, "--", "--run", "/work/thread-cap.lean", String(CAP_TASKS), "20", "6000"],
+    120_000, { ...TRACE_LEAN, THREAD_CAP_MB: String(CAP_MB), THREAD_CAP_LIMIT_S: "60" });
+  noteMisses("thread-cap", capRun.stderr);
+} finally {
+  rmTemp(capDir);
+}
+let cap = null;
+try { cap = JSON.parse(/^\[thread-cap\] SUMMARY (\{.*\})$/m.exec(capRun.stderr)?.[1] ?? "null"); } catch { cap = null; }
+const capMissing = cap ? null : `no SUMMARY line (exit ${capRun.status}${capRun.timedOut ? ", killed by the timeout" : ""})`;
+const capUnclean = /RuntimeError|Aborted\(|^ABORT:|Could not find native implementation|worker sent an error/m.exec(capRun.stderr)?.[0] ?? null;
+gate(!!cap && cap.capped && cap.wrapped && cap.spawns > 0 && cap.nullSpawns === 0,
+  `[0049] thread creation at a ${CAP_MB} MiB heap ceiling: no thread starts on a NULL block (no spawn with pthread_ptr 0)`,
+  capMissing ?? `${cap.spawns} spawns, ${cap.nullSpawns} with pthread_ptr 0${cap.nullSpawns ? ` (the first at ${cap.firstNullMs} ms: ${JSON.stringify(cap.firstNull)})` : ""}`
+    + `${cap.wrapped ? "" : "; spawnThread was never wrapped"}${cap.capped ? "" : "; the Memory was not capped"}`);
+gate(!!cap && cap.panics >= 1 && cap.leanSpawned >= 1 && cap.leanSpawned < CAP_TASKS && !cap.leanDone && !capUnclean,
+  `[0049] at that ceiling the run ends with "INTERNAL PANIC: out of memory" while it starts its tasks (no trap, abort or false missing-native error)`,
+  capMissing ?? `${cap.panics} panic line(s) after ${cap.leanSpawned} of ${CAP_TASKS} tasks started, heap ${cap.bytes ? `${Math.round(cap.bytes / 1048576)} MiB` : "?"}, ended by ${cap.why}`
+    + `${cap.leanDone ? `; the probe finished: the cap was not reached (calibrate CAP_MB)` : ""}${capUnclean ? `; ${capUnclean}` : ""}`);
+if (is0039) {
+  // the build's own count when the artifact is a build tree (gate-dir), as G2 reads it
+  let manifestCount = null;
+  try { manifestCount = JSON.parse(fs.readFileSync(path.join(artifact, "lib/temp/lean_wasm_symtab.json"), "utf8")).count; } catch { manifestCount = null; }
+  gate(!!cap && typeof cap.armed === "number" && cap.armed > 0 && cap.count === cap.armed && cap.selfcheck === 0
+      && (manifestCount === null || cap.armed === manifestCount),
+    "[0049] at that ceiling the native-symbol table survives (lean_wasm_symtab_stats(8) at the end equals its value at the first spawn, self-check 0)",
+    capMissing ?? `armed ${cap.armed} (lean_wasm_symtab_stats(8) at the first spawn), at the end ${cap.count}, self-check ${cap.selfcheck}`
+      + `${manifestCount === null ? "" : `, the build's manifest ${manifestCount}`}`);
+} else {
+  console.log("note  [0049] the native-symbol table at the heap ceiling: skipped (a runtime before 0039)");
+}
 // DEEP RECURSION AT A BROWSER'S STACK (patch 0036, qed64 HARDENING #60). Wasm frames run on the
 // engine's stack — a Chrome Worker gets 500 KiB, Node's pthreads 4 MiB — which Lean's own guards
 // never measured: running out threw a RangeError that killed the thread. The node-runner knob

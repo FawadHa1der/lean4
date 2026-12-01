@@ -444,14 +444,59 @@ test("the gate boots its children on this Node with --stack-size=8192, whatever 
   const r = run("gate.mjs", ["--artifact", a], { env: { ...process.env, PATH: emptyPath, L4W_TEST_LOG: log }, timeout: 120_000 });
   assert.equal(r.status, 1, r.stdout + r.stderr); // a fake runtime fails the checks, but every child ran
   const children = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  // 10 one-shot runs (3 of them deep-recursion probes, 1 the 0044 code probe) + the persistent probe + the 0037
-  // async-cases and 0042 module-cases persistent probes + block 7's bake (its snapshot cell needs the init.snap a fake
-  // runtime never writes)
-  assert.equal(children.length, 14);
+  // 11 one-shot runs (3 of them deep-recursion probes, 1 the 0044 code probe, 1 the 0049 heap-ceiling run with its
+  // --import preload) + the persistent probe + the 0037 async-cases and 0042 module-cases persistent probes + block 7's
+  // bake (its snapshot cell needs the init.snap a fake runtime never writes)
+  assert.equal(children.length, 15);
   for (const c of children) {
     assert.equal(c.execPath, process.execPath);
     assert.ok(c.execArgv.includes("--stack-size=8192"), JSON.stringify(c.execArgv));
   }
+});
+
+test("gate: the 0049 heap-ceiling cell judges its preload's SUMMARY (a fake runtime: a clean panic, then a NULL block)", () => {
+  // A fake glue for the heap-ceiling run only (every other child exits at once): the shared i64 Memory the
+  // preload caps, a table count behind 0039's two exports (kept at 0x540, as on 0bf1fb2: the preload reads it
+  // only through lean_wasm_symtab_stats(8)), and a `var spawnThread` it calls by name a turn later, once
+  // node-runner has run the glue (where QED64_COUNT_PTHREADS would wrap it).
+  const glue = (nullBlock) => [
+    "const args = globalThis.Module.arguments ?? [];",
+    'if (!args.includes("/work/thread-cap.lean")) process.exit(0);',
+    'const fs = require("node:fs");',
+    'const mem = new WebAssembly.Memory({ initial: 16n, maximum: 262144n, shared: true, address: "i64" });',
+    "const u = new BigUint64Array(mem.buffer, 0, 256); u[0x540 / 8] = 140861n;",
+    'globalThis.Module["_lean_wasm_symtab_stats"] = (k) => (k === 8 ? Number(u[0x540 / 8]) : -1);',
+    'globalThis.Module["_lean_wasm_symtab_selfcheck"] = () => (u[0x540 / 8] ? 0 : 1);',
+    "var spawnThread = (p) => 0;",
+    "setTimeout(() => {",
+    "  for (const ptr of [0x3e10d80, 0x5e20280]) spawnThread({ pthread_ptr: ptr });",
+    '  fs.writeSync(2, "[thread-cap] spawned 1\\n");',
+    nullBlock
+      ? '  spawnThread({ pthread_ptr: 0 }); u.fill(0n); fs.writeSync(2, "worker sent an error! undefined:undefined: memory access out of bounds\\n"); process.exit(1);'
+      : '  fs.writeSync(2, "INTERNAL PANIC: out of memory\\n"); setInterval(() => {}, 1000);',
+    "}, 50);",
+  ].join("\n");
+  const verdicts = (nullBlock, env = process.env) => {
+    const r = run("gate.mjs", ["--artifact", fakeArtifact(glue(nullBlock))], { env, timeout: 180_000 });
+    assert.equal(r.status, 1, r.stdout + r.stderr); // a fake runtime fails the other checks
+    return r.stdout.split("\n").filter((l) => l.includes("[0049]"));
+  };
+  const fixed = verdicts(false);
+  assert.equal(fixed.length, 3, fixed.join("\n"));
+  assert.ok(fixed.every((l) => l.startsWith(" ok ")), fixed.join("\n"));
+  assert.match(fixed[1], /— 1 panic line\(s\) after 1 of 48 tasks started, heap 1 MiB, ended by panic$/);
+  assert.match(fixed[2], /— armed 140861 \(lean_wasm_symtab_stats\(8\) at the first spawn\), at the end 140861, self-check 0$/);
+  // the caller's QED64_COUNT_PTHREADS=1 reaches no child (PINNED): node-runner's wrapper, assigned through the
+  // preload's accessor, would call itself
+  const counted = verdicts(false, { ...process.env, QED64_COUNT_PTHREADS: "1" });
+  assert.equal(counted.length, 3, counted.join("\n"));
+  assert.ok(counted.every((l) => l.startsWith(" ok ")), counted.join("\n"));
+  const stock = verdicts(true);
+  assert.equal(stock.length, 3, stock.join("\n"));
+  assert.ok(stock.every((l) => l.startsWith("FAIL")), stock.join("\n"));
+  assert.match(stock[0], /— 3 spawns, 1 with pthread_ptr 0 \(the first at \d+ ms: /);
+  assert.match(stock[1], /0 panic line\(s\) .*; worker sent an error$/);
+  assert.match(stock[2], /— armed 140861 \(lean_wasm_symtab_stats\(8\) at the first spawn\), at the end 0, self-check 1$/);
 });
 
 test("gate: block 7's inputs are refused before any child runs when given but unusable (exit 2)", () => {

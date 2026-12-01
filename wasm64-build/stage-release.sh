@@ -69,7 +69,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 JS="$REPO/wasm64-build/js"
 LINE=qed64-wasm64
-IMG=qed64-toolchain:emsdk-7.0.0
+IMG=qed64-toolchain:emsdk-7.0.0-0049
 BASE_IMG=emscripten/emsdk:7.0.0
 if ! git --version >/dev/null 2>&1 && [ -d /Library/Developer/CommandLineTools ]; then
   export DEVELOPER_DIR=/Library/Developer/CommandLineTools

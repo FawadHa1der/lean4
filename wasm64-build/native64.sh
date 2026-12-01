@@ -20,7 +20,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${1:?usage: native64.sh <tag>}"
 BD="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build-$TAG}"
-IMG=qed64-toolchain:emsdk-7.0.0
+IMG=qed64-toolchain:emsdk-7.0.0-0049
 JOBS="${JOBS:-10}"
 if ! git --version >/dev/null 2>&1 && [ -d /Library/Developer/CommandLineTools ]; then
   export DEVELOPER_DIR=/Library/Developer/CommandLineTools

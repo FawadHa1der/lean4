@@ -211,7 +211,7 @@ export const GLUE_SURFACE = Object.freeze([
   { id: "worker.onerror", need: "REQ", test: has(/worker\.onerror\s*=\s*e\s*=>\s*\{[\s\S]{0,300}?\bthrow\s+e\s*[;}]/),
     what: "a pthread Worker's error is rethrown on the main thread" },
   { id: "spawnThread", need: "REQ", test: all(/(?:var spawnThread\s*=|function spawnThread\s*\()/, /[^.\w]spawnThread\(\s*threadParams\s*\)/),
-    what: "a top-level spawnThread the glue calls by name (node-runner's QED64_COUNT_PTHREADS wraps it)" },
+    what: "a top-level, reassignable spawnThread the glue calls by name: QED64's worker wraps it at preRun to refuse pthread_ptr 0 (its HARDENING #98 memory-safety guard for runtimes before 0049); node-runner's QED64_COUNT_PTHREADS and the gate's 0049 heap-ceiling cell wrap it too" },
   { id: "cleanupThread", need: "TEST", test: has(/(?:var cleanupThread\s*=|function cleanupThread\s*\()/), what: "QED64 thread-storm probe" },
   { id: "proxiedJSCallArgs", need: "TEST", test: has(/var proxiedJSCallArgs\s*=/), what: "QED64 thread-storm probe" },
   { id: "EXITSTATUS, runtimeKeepaliveCounter, runtimeExited", need: "TEST",
@@ -224,14 +224,14 @@ export const GLUE_SURFACE = Object.freeze([
  * and RUNTIME_METHODS. Not MODULE_ONLY_METHODS: emsdk 7's glue has no such global.
  */
 export const GLUE_NAMES = Object.freeze([
-  // QED64's worker (K6: its docs/ARCHITECTURE.md "Glue internals the worker reads")
+  // QED64's worker (K6: its docs/ARCHITECTURE.md "Glue internals the worker reads"); spawnThread since its
+  // HARDENING #98 guard (it refuses pthread_ptr 0: W1, fixed in the runtime by 0049)
   "proxiedFunctionTable", "_proc_exit", "exitOnMainThread", "waitAsyncPolyfilled", "checkMailbox", "__emscripten_check_mailbox",
-  "PThread", "TTY", "runtimeKeepalivePush", "ABORT",
+  "PThread", "TTY", "runtimeKeepalivePush", "ABORT", "spawnThread",
   // every host's Module, the runtime methods the glue keeps as globals too, and memory; callMain's
-  // entry; the exit types; node-runner's thread count; and what QED64's worker before R7a reads (the
-  // copy lean4game pins)
+  // entry; the exit types; and what QED64's worker before R7a reads (the copy lean4game pins)
   "Module", "FS", "ENV", "callMain", "UTF8ToString", "wasmMemory",
-  "__emscripten_proxy_main", "ExitStatus", "spawnThread", "__emscripten_thread_mailbox_await", "_pthread_self",
+  "__emscripten_proxy_main", "ExitStatus", "__emscripten_thread_mailbox_await", "_pthread_self",
   // test probes only
   "cleanupThread", "proxiedJSCallArgs", "EXITSTATUS", "runtimeKeepaliveCounter", "runtimeExited", "ENVIRONMENT_IS_PTHREAD",
 ]);

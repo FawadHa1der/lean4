@@ -8,6 +8,7 @@ Author: Leonardo de Moura
 #include <vector>
 #include <iostream>
 #include <cstring>
+#include <cerrno>
 #ifdef LEAN_WINDOWS
 #include <windows.h>
 #else
@@ -120,6 +121,14 @@ struct lthread::imp {
         }
         std::unique_ptr<runnable> f = std::make_unique<runnable>(mk_thread_proc(p, get_max_heartbeat()));
         if (int err = pthread_create(&m_thread, &m_attr, _main, f.get()); err != 0) {
+#if defined(LEAN_EMSCRIPTEN)
+            // wasm: pthread_create fails with EAGAIN only when the thread's block (its stack, TLS and
+            // struct) or its mailbox cannot be allocated, i.e. at the heap ceiling (the build image's
+            // patch 0049 adds the checks Emscripten lacks). End as every other failed allocation does,
+            // with the documented panic and exit 1: an exception would escape a task thread unreported
+            // (Node: DataCloneError) or, where Lean catches it, leave the task unrun and its waiters hung.
+            if (err == EAGAIN || err == ENOMEM) lean_internal_panic_out_of_memory();
+#endif
             throw exception((sstream() << "failed to create thread: " << strerror(err)).str());
         }
         f.release();  // Now owned by thread_main

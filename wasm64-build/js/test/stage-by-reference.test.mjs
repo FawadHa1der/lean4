@@ -935,11 +935,11 @@ test("stage-release.sh by value: a runtime whose recipe names another base is re
   const R7 = "7".repeat(40), R6 = "6".repeat(40);
   const FROM = `${R7}=emscripten/emsdk:7.0.0;${R6}=emscripten/emsdk:6.0.5`;
   const env = (recipes, more = {}) => ({ STAGE_TEST_PATCHES: w.patches, QED64_BUILD_DIR: K, STAGE_TEST_RECIPES: recipes, STAGE_TEST_FROM: FROM, ...more });
-  const notLocal = /^stage-release: toolchain image qed64-toolchain:emsdk-7\.0\.0 is not local \(docker build docker-wasm64\)$/m;
+  const notLocal = /^stage-release: toolchain image qed64-toolchain:emsdk-7\.0\.0-0049 is not local \(docker build docker-wasm64\)$/m;
   const cases = [
     // [label, env, the refusal on stderr, the note on stdout (null: none), Docker asked]
     ["the runtime built on emsdk 6.0.5's recipe (a re-cut of an older release from a later script)", env(`${RT_KERNEL}=${R6}`),
-      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), but this script records qed64-toolchain:emsdk-7\.0\.0 on emscripten\/emsdk:7\.0\.0: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
+      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), but this script records qed64-toolchain:emsdk-7\.0\.0-0049 on emscripten\/emsdk:7\.0\.0: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
     ["no docker-wasm64 commit in the runtime's history", env(`${RT_KERNEL}=`),
       /^stage-release: no commit in 1234567890's history touches docker-wasm64: no toolchain recipe to record$/m, null, false],
     ["a recipe whose Dockerfile cannot be read", env(`${RT_KERNEL}=${"5".repeat(40)}`),
@@ -958,7 +958,7 @@ test("stage-release.sh by value: a runtime whose recipe names another base is re
     if (note) assert.match(r.stdout, note, label);
     else assert.doesNotMatch(r.stdout, /^note: /m, label);
     const docker = w.calls().filter((c) => c.tool === "docker").map((c) => c.argv.slice(0, 3).join(" "));
-    assert.deepEqual(docker, dockerAsked ? ["image inspect qed64-toolchain:emsdk-7.0.0"] : [], label);
+    assert.deepEqual(docker, dockerAsked ? ["image inspect qed64-toolchain:emsdk-7.0.0-0049"] : [], label);
     assert.equal(fs.existsSync(out), false, `${label}: nothing written`);
   }
 });

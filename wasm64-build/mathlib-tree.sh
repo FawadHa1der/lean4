@@ -28,7 +28,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${1:?usage: mathlib-tree.sh <tag>}"
 BD="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build-$TAG}"
-IMG=qed64-toolchain:emsdk-7.0.0
+IMG=qed64-toolchain:emsdk-7.0.0-0049
 MATHLIB_URL="${MATHLIB_URL:-https://github.com/leanprover-community/mathlib4}"
 MATHLIB_REV="${MATHLIB_REV:-$TAG}"
 # Before any git or python3: /usr/bin/git and /usr/bin/python3 are xcrun shims,

@@ -10,7 +10,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build}"
-IMG=qed64-toolchain:emsdk-7.0.0
+IMG=qed64-toolchain:emsdk-7.0.0-0049
 mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache"
 # what this build is of: written at the end only if the sources were clean at the
 # start and the end, unchanged between the two commits, and the binary embeds that
