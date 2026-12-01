@@ -113,8 +113,8 @@ changed only a native 32-bit build.
    Since 0050 a fix under `src` or `stage0` changes native stage1, the core's
    compiler: `build` rebuilds it, and `build.sh` then refuses the build dir's
    core, which Lake would replay (`PREV-STAGE`; its message is in the build
-   log). Remove `<build dir>/build/stage1/lib` and `<build dir>/build/stage1/.lake`
-   before running `build` again: the core is compiled whole (~15–20 min more).
+   log). Remove `<build dir>/build/stage1/lib` (Lake's outputs and traces live
+   under it) before running `build` again: the core is compiled whole (~15–20 min more).
 4. **Exports** — what the IR interpreter resolves by name (every boxed wrapper,
    all-object function without one, `@[export]` function, module initializer
    and constant cell; `gen-exports.py` says why each is there) is not exported

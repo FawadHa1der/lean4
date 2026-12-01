@@ -14,8 +14,10 @@ file can see. A core compiled by stage0 differed from stock in 454 of 2,584 modu
   core-exports.py compare <dump> <tag> [--allow <file>] [--repo <dir>] [--rev <commit>]
       native64.sh stage2: our core's Dump.lean output against official-<tag>.tsv. A module whose
       exported names (count, digest) differ, or that only one side has, must be in core-exports/
-      allow.txt, and every entry there must still be fork-patched: its source at <commit> (default
-      HEAD; native64.sh passes the commit whose sources stage2 compiled) differs from <tag>'s
+      allow.txt, and every entry there must still be fork-patched: its source (src/<M>.lean or
+      src/lake/<M>.lean) at <commit> (default HEAD; native64.sh passes the commit whose sources
+      stage2 compiled) differs from <tag>'s, changed, added or deleted. Both sides are commits read
+      from <repo> (default this checkout): its working tree is never read
 Exit 0 ok; 1 a difference outside the allowlist, a stale entry, or a module the dump could not read;
 2 usage, unreadable input, or a git diff that failed (the tag not in the repository).
 """
@@ -68,12 +70,10 @@ def write_ref(rows, out, comment):
             fh.write("\t".join((m,) + rows[m]) + "\n")
 
 
-def source_of(repo, module):
+def sources_of(module):
+    """The paths a core module's source can have in the repository: the library's, or Lake's."""
     rel = module.replace(".", "/") + ".lean"
-    for cand in (f"src/{rel}", f"src/lake/{rel}"):
-        if os.path.exists(os.path.join(repo, cand)):
-            return cand
-    return None
+    return [f"src/{rel}", f"src/lake/{rel}"]
 
 
 def cmd_official(a):
@@ -128,10 +128,12 @@ def cmd_compare(a):
     repo = a.repo or os.path.dirname(HERE)
     stale = []
     for m in sorted(allow):
-        src = source_of(repo, m)
-        rc = 0 if src is None else subprocess.run(["git", "-C", repo, "diff", "--quiet", a.tag, a.rev, "--", src]).returncode
-        if rc not in (0, 1):   # never read a failed diff (the tag not fetched) as "fork-patched"
-            print(f"core-exports: git diff {a.tag} {a.rev} -- {src} failed (exit {rc}): are the tag {a.tag} and {a.rev} in {repo}?", file=sys.stderr)
+        srcs = sources_of(m)
+        # tree to tree, never the working tree (a file a later commit removed is still the --rev's):
+        # exit 1 = changed, added or deleted by the fork at --rev
+        rc = subprocess.run(["git", "-C", repo, "diff", "--quiet", a.tag, a.rev, "--", *srcs]).returncode
+        if rc not in (0, 1):   # never read a failed diff (the tag not fetched, no repository) as "fork-patched"
+            print(f"core-exports: git diff {a.tag} {a.rev} -- {' '.join(srcs)} failed (exit {rc}): are the tag {a.tag} and {a.rev} in {repo}?", file=sys.stderr)
             return 2
         if rc == 0:
             stale.append(m)

@@ -1,7 +1,8 @@
 // ../core-pairing.py and ../core-exports.py (PATCHES 0050, the stage2 core) on synthetic trees: the
 // premise native64.sh's stage2 pass checks, the freshness guard mathlib-tree.sh runs on every tree of its
 // selection, the pairing stage-release.sh checks on the staged pack manifests, and the exported-names
-// comparison against the committed official reference with its allowlist (cases that never reach git).
+// comparison against the committed official reference with its allowlist (its fork-patched check on a
+// scratch git repository).
 // Real-data controls (2026-12-01, read-only): the pairing passes on lean-v4.36.0-e4ef493
 // as staged (25,068 core artifacts, 12,943 native64 facets, 0 differ) and fails with the stage2
 // experiment's native64 beside it (2,591 modules); the guard passes on the experiment's trees and fails on
@@ -127,8 +128,8 @@ test("core-exports compare: our dump against the official reference; differences
   const d = tmp(), dump = path.join(d, "dump.tsv"), allow = path.join(d, "allow.txt");
   // Dump.lean's output: each module's olean path, exported and private counts, the exported names' digest
   const raw = (rs) => rs.map(([m, ...r]) => [`/x/lib/lean/${m.split(".").join("/")}.olean`, ...r].join("\t")).join("\n") + "\n";
-  // --repo: an empty dir, so an allowlist entry has no source there and git is never asked
-  const compare = () => spawnSync(python, ["-I", path.join(BUILD, "core-exports.py"), "compare", dump, tag, "--allow", allow, "--repo", d], { encoding: "utf8" });
+  // --repo: an empty dir by default (no allowlist entry, so git is never asked), or a scratch repository
+  const compare = (repo = d, ...more) => spawnSync(python, ["-I", path.join(BUILD, "core-exports.py"), "compare", dump, tag, "--allow", allow, "--repo", repo, ...more], { encoding: "utf8" });
   write(allow, "# none\n"); write(dump, raw(rows));
   let r = compare();
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -137,10 +138,33 @@ test("core-exports compare: our dump against the official reference; differences
   write(dump, raw(rows.map((x) => (x[0] === m ? [m, x[1], x[2], `${x[3]}0`] : x))));
   r = compare();
   assert.equal(r.status, 1); assert.match(r.stdout, new RegExp(`OUTSIDE the allowlist: 1: ${m.replaceAll(".", "\\.")}$`, "m"));
-  // allowed, but an entry must still be fork-patched: one whose source is not in the repository is stale
+  // allowed, and an entry must still be fork-patched: its source differs between <tag> and --rev, read from the
+  // repository's commits, never its working tree. A scratch repository: <tag> holds m's and m2's sources; the
+  // next commit (the fork) changes m's
+  const g = tmp(), m2 = rows[2][0], src = (x) => path.join(g, "src", `${x.split(".").join("/")}.lean`);
+  const git = (...args) => {
+    const x = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", ...args], { cwd: g, encoding: "utf8" });
+    assert.equal(x.status, 0, `git ${args.join(" ")}: ${x.stderr}`);
+    return x.stdout.trim();
+  };
+  git("init", "-q"); write(src(m), "-- the tag's\n"); write(src(m2), "-- unchanged\n");
+  git("add", "-A"); git("commit", "-q", "-m", "tag"); git("tag", tag);
+  write(src(m), "-- the fork's\n"); git("commit", "-q", "-am", "fork");
+  const rev = git("rev-parse", "HEAD");
   write(allow, `${m} fork-patched\n`);
-  r = compare();
-  assert.equal(r.status, 1); assert.match(r.stdout, /stale allowlist entries \(not fork-patched\): 1/); assert.doesNotMatch(r.stdout, /OUTSIDE/);
+  r = compare(g);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  // a working tree that lacks the file changes nothing (--rev's tree is read, here given explicitly)
+  fs.rmSync(src(m));
+  r = compare(g, "--rev", rev);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  // an entry whose source the fork left as the tag's, or that has no source in either tree, is stale
+  write(allow, `${m} fork-patched\n${m2} unchanged\nInit.NoSuchModule nowhere\n`);
+  r = compare(g);
+  assert.equal(r.status, 1); assert.match(r.stdout, /stale allowlist entries \(not fork-patched\): 2: /); assert.doesNotMatch(r.stdout, /OUTSIDE/);
+  // a --repo git cannot read is a failed diff, never "fork-patched" or "stale": exit 2
+  r = compare(d);
+  assert.equal(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /^core-exports: git diff .* failed \(exit \d+\)/m);
   // a module Dump.lean could not read (its ERR line has three fields) is reported as such
   write(allow, "# none\n"); write(dump, raw(rows).replace(/^(\S+)\t.*$/m, "$1\tERR\tsome error"));
   r = compare();

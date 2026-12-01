@@ -48,7 +48,7 @@ NS1_ID="$(python3 -I "$REPO/wasm64-build/core-pairing.py" toolchain-id "$NATIVE_
 # oleans never enter a trace: a core compiled by another native stage1 (or, in a build dir from
 # before 0050, by stage0) would be REPLAYED, not rebuilt
 if [ -d "$BUILD_DIR/build/stage1/lib/lean" ] && [ "$(sed -n 2p "$BUILD_DIR/PREV-STAGE" 2>/dev/null)" != "$NS1_ID" ]; then
-  echo "build.sh: $BUILD_DIR/build/stage1's core was compiled by $( [ -f "$BUILD_DIR/PREV-STAGE" ] && echo "another native stage1 ($(sed -n 1p "$BUILD_DIR/PREV-STAGE" | cut -c1-10))" || echo "stage0 (a build dir from before 0050)"), and Lake would replay it: use a fresh QED64_BUILD_DIR (or remove build/stage1/lib and build/stage1/.lake there); nothing touched" >&2; exit 1
+  echo "build.sh: $BUILD_DIR/build/stage1's core was compiled by $( [ -f "$BUILD_DIR/PREV-STAGE" ] && echo "another native stage1 ($(sed -n 1p "$BUILD_DIR/PREV-STAGE" | cut -c1-10))" || echo "stage0 (a build dir from before 0050)"), and Lake would replay it: use a fresh QED64_BUILD_DIR (or remove build/stage1/lib there: Lake's outputs and traces live under it); nothing touched" >&2; exit 1
 fi
 mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache"
 printf '%s\n%s\n' "${NS1_COMMIT:-unrecorded}" "$NS1_ID" > "$BUILD_DIR/PREV-STAGE"

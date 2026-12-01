@@ -442,7 +442,7 @@ NATIVE="$(tr -d ' \n\r' < "$K/native/NATIVE-COMMIT")"; MATHLIB="$(tr -d ' \n\r' 
 # before 0049, e4ef493 included (an older release is re-cut from a branch off its record commit, RELEASE.md)
 NS="$(tr -d ' \n\r' 2>/dev/null < "$K/native/NATIVE-STAGE" || echo stage1)"
 case "$NS" in stage1|stage2) ;; *) die "$K/native/NATIVE-STAGE says '$NS'" ;; esac
-[ -x "$K/native/$NS/bin/lean" ] || die "$K/native/$NS/bin/lean missing (native64.sh $TAG)"
+[ -x "$K/native/$NS/bin/lean" ] || die "$K/native/$NS/bin/lean missing ($([ "$NS" = stage2 ] && echo "native64.sh $TAG stage2" || echo "an import build dir from before 0050: native64.sh $TAG from a checkout of ${NATIVE:0:10}"))"
 git cat-file -e "$NATIVE^{commit}" 2>/dev/null || die "native commit $NATIVE is not in this repository"
 [ -z "$(git status --porcelain -- wasm64-build/js wasm64-build/PATCHES.md)" ] || die "wasm64-build/js or PATCHES.md has uncommitted changes: the tools tarball and the patch id come from HEAD — commit them first"
 TOOLS_COMMIT="$(git rev-parse HEAD)"
