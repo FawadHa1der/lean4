@@ -458,8 +458,9 @@ const SHIMS = {
   //                                           for the runtime's and native64's)
   //   STAGE_TEST_FROM "<recipe>=<image>[;…]"  show <recipe>:docker-wasm64/Dockerfile: "FROM <image>"; another recipe's fails
   //   STAGE_TEST_STDLIB_DIFF, _FORMAT_DIFF,   diff: the changed paths ("," between them) for a pathspec naming
-  //   _RECIPE_DIFF                            src/Init (the stdlib), docker-wasm64 (the recipe) or neither (the olean
-  //                                           format); --quiet exits 1 when any
+  //   _RECIPE_DIFF, _IMAGE_DIFF               src/Init (the stdlib), docker-wasm64 (the recipe), docker-wasm64/Dockerfile
+  //                                           (the image's input) or none of them (the olean format); --quiet exits 1
+  //                                           when any
   git: `${SHIM_HEAD}let a = process.argv.slice(2), C = null;
 if (a[0] === "-C") { C = a[1]; a = a.slice(2); }
 log({ tool: "git", C, argv: a });
@@ -484,7 +485,8 @@ switch (a[0]) {
   case "symbolic-ref": say("refs/heads/qed64-wasm64\\n"); break;
   case "log": say((per(e.STAGE_TEST_RECIPES)[a[3]] ?? e.STAGE_TEST_RECIPE ?? JSON.parse(fs.readFileSync(e.STAGE_TEST_BASE_RECORD, "utf8")).docker.recipeCommit) + "\\n"); break;
   case "diff": {
-    const list = ((a.includes("src/Init") ? e.STAGE_TEST_STDLIB_DIFF : a.includes("docker-wasm64") ? e.STAGE_TEST_RECIPE_DIFF : e.STAGE_TEST_FORMAT_DIFF) ?? "").split(",").filter(Boolean);
+    const list = ((a.includes("src/Init") ? e.STAGE_TEST_STDLIB_DIFF : a.includes("docker-wasm64/Dockerfile") ? e.STAGE_TEST_IMAGE_DIFF
+      : a.includes("docker-wasm64") ? e.STAGE_TEST_RECIPE_DIFF : e.STAGE_TEST_FORMAT_DIFF) ?? "").split(",").filter(Boolean);
     if (a.includes("--quiet")) process.exitCode = list.length ? 1 : 0;
     else say(list.map((x) => x + "\\n").join(""));
     break;
@@ -940,6 +942,9 @@ test("stage-release.sh by value: a runtime whose recipe names another base is re
     // [label, env, the refusal on stderr, the note on stdout (null: none), Docker asked]
     ["the runtime built on emsdk 6.0.5's recipe (a re-cut of an older release from a later script)", env(`${RT_KERNEL}=${R6}`),
       /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), but this script records qed64-toolchain:emsdk-7\.0\.0-0049 on emscripten\/emsdk:7\.0\.0: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
+    ["the runtime built on the same base from another Dockerfile (a re-cut of e4ef493, before 0049, from this line)",
+      env(`${RT_KERNEL}=${R7}`, { STAGE_TEST_IMAGE_DIFF: "docker-wasm64/Dockerfile" }),
+      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 7777777777, whose Dockerfile is not HEAD's, but this script records qed64-toolchain:emsdk-7\.0\.0-0049, the image of HEAD's Dockerfile: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
     ["no docker-wasm64 commit in the runtime's history", env(`${RT_KERNEL}=`),
       /^stage-release: no commit in 1234567890's history touches docker-wasm64: no toolchain recipe to record$/m, null, false],
     ["a recipe whose Dockerfile cannot be read", env(`${RT_KERNEL}=${"5".repeat(40)}`),

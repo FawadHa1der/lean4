@@ -446,12 +446,18 @@ PKG_VERSION="$(node -p 'require(process.argv[1]).version' "$JS/package.json")"
 # staging of a runtime built on another base (a re-cut of a release built before an emsdk move,
 # staged after it) would record this script's image beside that recipe. Git only: before Docker and
 # before the first write. An empty RECIPE must stop here, or the read below would take the index's.
+# The base alone no longer names the image: since 0049 two recipes share emscripten/emsdk:7.0.0 under
+# two tags (qed64-toolchain:emsdk-7.0.0 for lean-v4.36.0-e4ef493, -0049 after it). So the recipe's
+# Dockerfile, the image's only input (it has no COPY or ADD), must be HEAD's, the one IMG names. The
+# Dockerfile, not all of docker-wasm64: configure-qed64.sh runs in the container, it is not baked in.
 RECIPE="$(git log -1 --format=%H "$C" -- docker-wasm64)"
 [ -n "$RECIPE" ] || die "no commit in ${C:0:10}'s history touches docker-wasm64: no toolchain recipe to record"
 FROM_AT_RECIPE="$(git show "$RECIPE:docker-wasm64/Dockerfile" | awk '$1 == "FROM" && !n++ { print $2 }')" \
   || die "cannot read docker-wasm64/Dockerfile at ${RECIPE:0:10}"
 [ "${FROM_AT_RECIPE%@*}" = "$BASE_IMG" ] \
   || die "kernel ${C:0:10} was built from the docker-wasm64 recipe at ${RECIPE:0:10} (FROM ${FROM_AT_RECIPE:-nothing}), but this script records $IMG on $BASE_IMG: stage it from a commit whose stage-release.sh names that recipe's image (an older release's re-cut: a branch off its record commit, RELEASE.md)"
+git diff --quiet "$RECIPE" HEAD -- docker-wasm64/Dockerfile \
+  || die "kernel ${C:0:10} was built from the docker-wasm64 recipe at ${RECIPE:0:10}, whose Dockerfile is not HEAD's, but this script records $IMG, the image of HEAD's Dockerfile: stage it from a commit whose stage-release.sh names that recipe's image (an older release's re-cut: a branch off its record commit, RELEASE.md)"
 # native64, and the packs it compiles, come from the import build dir $K (native commit $NATIVE). When
 # its recipe is not the runtime's (a runtime-only cut across an emsdk move), the record says so: the
 # docker block is the runtime's. (By reference such a cut is refused: stage-by-reference.mjs.)
