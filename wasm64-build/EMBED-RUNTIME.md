@@ -186,6 +186,18 @@ mutating `Module.ENV` in `preRun`. Two readers see them:
   with its own library keeps out of reach). On macOS `/tmp` and `/home` are
   symlinks, and the prologue's NODEFS mounts of them only work with their
   targets as roots (`node-runner.mjs` substitutes them).
+- Node [GLUE]: a single NODEFS read or write of 2^31 bytes or more is silently
+  wrong. Node moves at most 2^31-1 bytes per call, the glue reports its refusal
+  as a success with a stale byte count, and so a read returns wrong bytes and a
+  write leaves a wrong file (every runtime so far; the fix, K8 row 17, is
+  deferred). Lean makes such calls itself for a transfer over 2 GiB: a region
+  load, an `IO.FS` read or write, and since the emsdk 7 move a snapshot save.
+  So a Node host that may meet one wraps NODEFS before its first mount, as
+  QED64's runner does from its HARDENING #96 on: each `NODEFS.stream_ops` read
+  or write reaches Node in calls of at most 1 GiB, and a Node error code the
+  glue cannot map becomes EIO (29) instead of a success. `node-runner.mjs` and
+  `persistent-probe.mjs` do not (RELEASE-PIPELINE.md, "All of Mathlib and
+  NODEFS").
 
 ### 3.4 The resident language server (0031/0032)
 
@@ -222,9 +234,22 @@ one session per Worker.
 
 `Module.arguments = [<lean args>]` without `noInitialRun`: `main` initializes
 for real and runs the ordinary CLI (`-o x.olean x.lean`,
-`--incr-header-save=<file> x.lean` to bake a snapshot, …). **The process never
-exits after `main`** (the keepalive swallows the exit): judge the job by its
-output and reap the process, as `gate.mjs` does.
+`--incr-header-save=<file> x.lean` to bake a snapshot, …). **One exit does not
+end the process** [GLUE]: a Lean thread's exit (`main`'s end, or an
+`INTERNAL PANIC` on any thread, §5) is proxied to the main runtime thread, where
+`exitOnMainThread` pops the keepalive `callMain` pushed, but 0020's, held around
+the mailbox callback that runs it (§5), keeps the runtime alive: `_proc_exit`
+sets the exit status (`process.exitCode`), skips `terminateAllThreads` and
+`onExit`, and the `ExitStatus` it throws is swallowed. The runtime then ends at
+whichever comes first: the next proxied exit, whose pop drains the keepalive,
+ends the process with its own status; the end of any Lean thread, whose cleanup
+message runs `maybeExit` outside 0020's bracket, ends it with the swallowed
+exit's status. Either way every thread is terminated and `onExit` fires. So the
+process does not exit after `main` alone: judge the job by its output and reap
+the process, as `gate.mjs` does. A pthread's panic followed by `main`'s normal
+end exits 0 only if no Lean thread ends between them (else 1, at that thread's
+end), and two panics exit 1: judge a Node run by its `INTERNAL PANIC` line, not
+by its exit status (PATCHES.md 0049).
 
 `main`'s Node prologue (`src/util/shell.cpp`), which runs after `preRun`,
 copies the HOST `LEAN_PATH` into the VFS environment, mounts the host's `/home`
@@ -324,6 +349,32 @@ its Worker).
   (emscripten#28059, #27995), which starts `[exitOnMainThread, _proc_exit, …]`
   and holds function expressions the Terser pass inlined. A worker that hooks
   `[0]` and `[1]` sees no FileWorker exit on such a runtime: it re-pins first.
+- **Out of memory** [RT]: a Lean allocation that fails prints
+  `INTERNAL PANIC: out of memory` on stderr and calls `exit(1)` on its thread.
+  On a Lean pthread that exit reaches the host as a proxied exit (above; under
+  Node, §3.5). On the main runtime thread, inside a host's own call
+  (`_lean_wasm_compile`, a snapshot load, the initialization), it runs there:
+  with the host's keepalive held (§3.2) `onExit` does not fire, no hook on
+  `proxiedFunctionTable` sees it, and the call throws an `ExitStatus` with
+  `status` 1 (on its way out it runs C++ destructors, and a `noexcept` frame
+  turns it into an abort: §6). Since 0049 a Lean thread creation that cannot
+  get memory (its ~8 MiB block or its mailbox) ends with the same panic. A
+  failed C++ `new` ends with `onAbort` instead (0043;
+  `RuntimeError: unreachable`, §6), and so would the start of libuv's
+  threadpool, which nothing on wasm reaches. One creation is not Lean's: when
+  `callMain` cannot create Lean's main thread, it gets the EAGAIN back and
+  passes it to `exitJS`, an exit status of 6 with no panic line. On runtimes
+  before 0049, up to lean-v4.36.0-e4ef493, a thread whose block cannot be
+  allocated starts on a NULL block: it zeroes the first ~9.7 KB of memory, the
+  native-symbol table's header (at 0x400 on e4ef493) among it, and the session
+  then traps, wedges, reports false "Could not find native implementation"
+  errors or runs on silently. [GLUE] The glue's `spawnThread` receives
+  `pthread_ptr` 0 before such a thread runs (the memory is already zeroed
+  then), so a host pinned to one of those runtimes can catch it there: QED64's
+  worker refuses such a spawn (its HARDENING #98 guard; the rule for such
+  wrappers is in the [GLUE] surface below). A tripwire reads the table's count
+  through `_lean_wasm_symtab_stats(8)` (§2), never at a fixed address: a build
+  may move the table (PATCHES.md 0049).
 - **Mailbox** [GLUE, HARDENING #52 in QED64]: a lost main-thread mailbox
   wakeup can freeze every Lean pthread. QED64 switches the glue to
   postMessage notifications (`waitAsyncPolyfilled = true` in `preRun`) and
@@ -361,14 +412,19 @@ its Worker).
   exported on `Module` (emsdk 7) or held in `FS.filesystems` (6.0.5); `TTY` with
   `ttys[…].ops.put_char` called per byte; `callMain` running `_emscripten_proxy_main`;
   `runtimeKeepalivePush`; `ABORT`; `class ExitStatus`; the thrown string `"unwind"`; a pthread
-  Worker's `onerror` rethrowing; a top-level `spawnThread` the glue calls by name (node-runner's
-  `QED64_COUNT_PTHREADS`); and what QED64's worker before its 58e1918 and R7a (f83bc70) reads, in
+  Worker's `onerror` rethrowing; a top-level `spawnThread` the glue calls by name, which QED64's
+  worker wraps at preRun to refuse `pthread_ptr` 0 (its HARDENING #98 guard, for the runtimes before
+  0049: "Out of memory" above), as node-runner's `QED64_COUNT_PTHREADS` and the gate's 0049 cell
+  wrap it to watch spawns; and what QED64's worker before its 58e1918 and R7a (f83bc70) reads, in
   the copy lean4game pins (QED64 73d7f3b): `PThread`'s `allocateUnusedWorker`, `getNewWorker` and
   `returnWorkerToPool` called as `PThread.x()`, `__emscripten_thread_mailbox_await` with a literal
   `pthread_ptr+N`, and a top-level `_pthread_self` (also QED64's thread-storm and liveness lanes).
   That copy also hooks `proxiedFunctionTable[0]` = `_proc_exit` and `[1]` = `exitOnMainThread`,
   which emsdk 7's sorted table cannot keep: a note of its own reports it (present or absent), never
-  a failure, and lean4game re-pins past QED64 58e1918 before it runs on such a runtime. Test
+  a failure, and lean4game re-pins past QED64 58e1918 before it runs on such a runtime. On a
+  runtime from 0049 on, a `spawnThread` wrapper must not refuse a spawn by returning 6 (EAGAIN):
+  `thread.cpp` turns any EAGAIN from `pthread_create` into the out-of-memory panic. QED64's guard
+  returns 6 only for `pthread_ptr` 0, which 0049 makes unreachable. Test
   probes' reach-ins (`cleanupThread`, `proxiedJSCallArgs`, `EXITSTATUS`, `runtimeKeepaliveCounter`,
   `runtimeExited`, `ENVIRONMENT_IS_PTHREAD`) are reported, not required. `js/exports-audit.mjs`
   lists what a consumer tree touches against this list and the export contract, and the BARE reads

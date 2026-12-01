@@ -1544,3 +1544,322 @@ its HARDENING #94 first; lean4game and the showcase through QED64 pin bumps (lea
 from before this release fails a 7.0.0 runtime (S6, and its node-runner stops at
 `FS.filesystems`): gate it with this release's tools, which still pass the published 6.0.5
 runtimes.
+
+## 0049 — wasm: a thread creation that cannot get memory ends with the documented panic (a backport of emscripten#28402) (0aee0cfc5c)
+
+0049 and 0050 are the stage2-core release's two patches (K8 rows 18 and 19, approved by the user
+2026-12-01): one revertible commit each, in this order after lean-v4.36.0-e4ef493's record commit
+(880b63b665). Between them, 9e4faaaa2d (tooling, outside `SRC_PATHS`) makes staging by value refuse
+a runtime whose recipe's `Dockerfile` is not HEAD's (below). The same release ships the complete
+Mathlib as a fourth pack, `mathlib-rest` (row 20, f5ee8d1263: packaging, with no entry of its own;
+it lands after 0050's commit, so a release that carries it is at patch 0050 or later, the docs'
+"since PATCHES 0050"), and stays on Emscripten 7.0.0 (below, "Upstream").
+
+**The problem** (the kernel's W1, `work/oom-cap-2026-11-30/NOTES.md`, kernel-local). Emscripten's
+`__pthread_create` takes a new thread's whole block from `emscripten_builtin_malloc` (the struct,
+TLS, TSD, an 8 KiB guard and the stack: about 8.01 MiB for a Lean thread, whose stacks are 8 MiB)
+and does not check it (`system/lib/pthread/pthread_create.c` lines 160-161, the same in 6.0.5 and
+7.0.0). At a heap ceiling (a host's `maximum`, or the 16 GiB address space) the allocator returns
+NULL, as it should (mimalloc and dlmalloc alike), and then:
+- the memset zeroes the first ~9.7 KB of memory ([0, 9726) on e4ef493), where the 0039 native-symbol
+  table's header lies: its count (at 0x400 on e4ef493, 0x540 on 0bf1fb2, 0x520 on b081e7c) becomes
+  0, and on e4ef493 the table's first ~876 names go with it;
+- the thread is built inside static data (on e4ef493 its struct at address 0, its TLS at 216, its
+  TSD at 496 and its stack at [0x25F0, 0x8025F0)), and later NULL-block threads share the struct
+  and the stack;
+- `pthread_create` returns 0.
+
+The new thread's mailbox (`em_task_queue_create`) was stored unchecked the same way. Seen endings:
+false "Could not find native implementation" errors, traps (out of bounds; a null slot, which Node's
+V8 calls "function signature mismatch" and Chrome's "null function"), 24 s wedges, a garbled panic
+text, and, in QED64's page, sessions that ran on silently with the table wiped (4 of 6 NULL-block
+sessions). Silent wrong output is possible by construction (libc++'s digit table and musl's libm
+tables lie within the NULL stack's reach; shared or stale TLS can carry another thread's cancel
+token) and was not observed. The released runtimes have it (checked on e4ef493, 0bf1fb2 and b081e7c;
+the older ones, not checked, use the same 6.0.5 source): under Node every capped run that created a
+thread at the cap got a NULL block (e4ef493 121/121, 0bf1fb2 45/45, b081e7c 45/45), and QED64's page
+at a 6 GiB cap got them in Chromium 151 and release Firefox 158 (10 spawns with `pthread_ptr` 0, in
+6 sessions over 11 runs; none in a run at 8 GiB).
+
+**The change**, in two halves:
+1. **The build image** (`docker-wasm64/Dockerfile`, a step after 0020's): one anchored `python3 -I`
+   edit of Emscripten 7.0.0's `pthread_create.c`. `if (!block) return EAGAIN;` goes between the
+   block's allocation and its memset; right after `_emscripten_thread_mailbox_init(new)`, before
+   anything refers to the new thread, goes
+   `if (!new->mailbox) { emscripten_builtin_free(block); return EAGAIN; }`. The step pins its input
+   (sha256 6234a468…, 7.0.0's file) and its result (87d84d99…, the copy validated below) and asserts
+   each anchor once. It also asserts that the image ships no prebuilt wasm64 system library, so
+   every wasm64 link compiles libc-mt.a from the patched source (the image's prebuilt wasm32
+   libraries keep the old code; nothing here links wasm32). The patched recipe has its own tag,
+   `qed64-toolchain:emsdk-7.0.0-0049` (`build.sh`, `native64.sh`, `mathlib-tree.sh`,
+   `stage-release.sh`), so e4ef493's `qed64-toolchain:emsdk-7.0.0` (`sha256:033dace1…`) is never
+   re-pointed. Both recipes build on `emscripten/emsdk:7.0.0`, so the base no longer names the
+   image: since 9e4faaaa2d staging by value also refuses a runtime whose recipe's `Dockerfile` is
+   not HEAD's, and a re-cut of e4ef493 from this line cannot record the new image beside its recipe
+   (RELEASE.md).
+2. **The runtime** (`src/runtime/thread.cpp`, `lthread::imp::imp`): on Emscripten, EAGAIN or ENOMEM
+   from `pthread_create` calls `lean_internal_panic_out_of_memory()` instead of throwing "failed to
+   create thread". The exception would escape a task thread unreported (Node: DataCloneError) or,
+   where Lean catches it, leave the task unrun and its waiters hung. In this link only those two
+   allocations make `pthread_create` return EAGAIN: the glue's own two EAGAIN returns cannot happen
+   (`spawnThread` always gets a Worker, as PROXY_TO_PTHREAD forces `PTHREAD_POOL_SIZE_STRICT=0`, and
+   a host without SharedArrayBuffer never starts the runtime). A host's `spawnThread` wrapper can
+   return one too ("For consumers", below). Native builds are unchanged.
+
+So a Lean thread creation at the ceiling ends as a failed Lean allocation does:
+`INTERNAL PANIC: out of memory` on stderr, then `exit(1)` on the panicking thread. From a Lean
+pthread that exit is proxied to the main runtime thread (EMBED-RUNTIME.md §5): a browser host that
+hooks it sees exit 1. On the main runtime thread, inside a host's own call (`_lean_wasm_compile`, a
+snapshot load), the exit runs there: no hook on `proxiedFunctionTable` sees it, and the call throws
+an `ExitStatus` (EMBED-RUNTIME.md §5). Under Node the one-shot CLI does not end at a pthread's panic
+(EMBED-RUNTIME.md §3.5, corrected with this patch): the keepalive swallows the first proxied exit,
+which still sets the exit status. The process then ends at the next proxied exit, with that exit's
+status, or at the end of any Lean thread before it, with the swallowed exit's status. So a pthread's
+panic followed by `main`'s normal end exits 0 only if no Lean thread ends between them, and two
+panics exit 1: judge a Node run by the `INTERNAL PANIC` line, not by its exit status.
+
+**Upstream.** Emscripten #28402 (4acf5c6bd6, merged 2026-11-30, with
+`test/other/test_pthread_create_nomem.c`) adds the same two checks. It came after 7.0.1, so 7.0.2
+is the first release with them (none was out on 2026-12-01). The image half is therefore a
+backport: **delete the step at the first move to emsdk 7.0.2 or later.** Its input pin fails there,
+and so do both anchors. One placement differs: #28402 also moves the mailbox's initialization above
+the thread profiler's, and the backport keeps 7.0.0's order. That changes nothing in this link: the
+profiler's initialization is compiled only without NDEBUG, the release's libc-mt.a is NDEBUG at -O3
+and is linked with no `--threadprofiler`, and the output pin holds the validated copy. The
+thread.cpp half stays (upstream also returns EAGAIN). Emscripten 7.0.1 was evaluated on 2026-12-01
+and is not adopted: the user's condition was that it include one of our fixes, and it includes none
+(not #28402, nor a NODEFS fix for K8 row 17, nor a fix of 0020's bug). Its #28186 fixes a
+NOTIFY_BIT loss when the main runtime thread itself sends a proxy, which this runtime's main thread
+does not do (read in source, not measured): it is not the lost wakeup that 0035 and QED64's
+HARDENING #52 work around. On a 7.0.1 base the step stops at its input pin (#28209 and #28225
+change the file elsewhere); the same two edits apply there, with pins 97237127… in and 11f04b97…
+out (computed, not built).
+
+**Not covered.**
+- A failed C++ `new` still aborts (0043: mimalloc's `operator new`, and the fork installs no
+  new-handler). An optional new-handler is a separate decision, deferred by the user 2026-12-01.
+- The link's two other callers of `__pthread_create` (the review of 0049) do not reach the panic.
+  Emscripten's `_emscripten_proxy_main`, which `callMain` runs to create Lean's main thread, returns
+  the EAGAIN to `callMain`, which passes it to `exitJS`: exit status 6, with no panic line. libuv's
+  threadpool start (`init_once`) would get EAGAIN and `abort()`, a clean abort, but nothing on wasm
+  reaches it: every `src/runtime/uv/*.cpp` is `#ifndef LEAN_EMSCRIPTEN`, and `io.cpp`'s `uv_fs_*`
+  calls pass no loop and no callback, so they run synchronously.
+- The rest of Emscripten's pthread library keeps its unchecked allocations (the W1 design's hunks
+  c-e, deferred by the user 2026-12-01): a mailbox that cannot grow drops the task, an async proxy
+  record is written through a NULL copy, and a failed synchronous proxy returns 0. Upstream main
+  adds another unchecked pair, in `_emscripten_run_js_on_main_thread_promise`.
+- Runtimes before this patch keep the defect. A host pinned to one can detect it: the glue's
+  `spawnThread` receives `pthread_ptr` 0 before that thread runs (the memory is already zeroed
+  then).
+
+**Validated before the commit** (the W1 heavy pass's M2, 2026-12-01, under the host lock;
+`work/oom-cap-2026-11-30/evidence/heavy/m2/`, kernel-local):
+- h0: the image's sources equal the patch base, and the edit yields 87d84d99….
+- h1, a C test of the image half alone: stock `pthread_create` returns 0 with `pthread_t` 0 and the
+  children share one stack; the patched one returns 6 (EAGAIN), and the children never run.
+- h2, a relink of the release line with both halves: `lean.wasm` b838eea6… differs from e4ef493's
+  24f92aa5… in exactly 2 of 164,620 function bodies (`__pthread_create` +31 B, `lthread::imp::imp`
+  +19 B), and `lean.js` is unchanged (cfeb0559…). The control relink equals the release byte for
+  byte.
+- h3 and M1: 48 Node runs that exercise the fix (43 runs of 8 variants of the reproduction, and 5
+  runs of M1's harness at a 1 GiB cap): 0 NULL blocks, 0 traps, 0 false missing-native errors, the
+  panic every time, and the table intact (140,861, self-check 0). Stock controls in the same session
+  still got NULL blocks and trapped.
+
+**Gate** (`js/gate.mjs`, after the task storm; probes `js/probes/thread-cap.lean` and
+`js/probes/thread-cap.preload.mjs`, the W1 heavy pass's M1 harness). The runtime runs at a 1 GiB
+heap cap: the preload, loaded with `node --import` into node-runner, caps the Memory the glue
+creates, wraps the glue's `spawnThread`, and reads the null page and the table's count (through
+`lean_wasm_symtab_stats(8)`, never at a fixed address: a build may move the table). 48 dedicated
+tasks start one every 20 ms and each holds its thread for 6 s, so the later creations meet the cap.
+Three checks follow:
+- no thread starts on a NULL block (no spawn with `pthread_ptr` 0);
+- the run ends with `INTERNAL PANIC: out of memory` while its tasks are still starting, with no
+  trap, abort or false missing-native error;
+- the 0039 table survives: `lean_wasm_symtab_stats(8)` at the end equals its value at the first
+  spawn and, on a build tree, the build's manifest (`lib/temp/lean_wasm_symtab.json`), and the
+  self-check is 0 (skipped, with a note, on a runtime before 0039).
+
+The panic check accepts any out-of-memory panic. It identifies 0049's path only because, on this
+layout, the ~8 MiB thread block is the first allocation to fail at the cap: a later core or runtime
+compares its spawns and its heap at the panic with the numbers below. A panic does not end a Node
+run by itself (EMBED-RUNTIME.md §3.5), so the preload ends the run 2 s after the first one. The cell
+needs only `--artifact`, so it runs in every mode of the gate (gate-dir, with the resident probe,
+the full gate) and adds three checks to each. The gate pins `QED64_COUNT_PTHREADS` empty for every
+child: node-runner's wrapper would capture the preload's.
+
+**Measured** (2026-12-01; `work/stage2-release-2026-12-01/`, kernel-local):
+- Gated alone (K8's rule; `b-row18.sh` B1-B4), as `-build-v4.36.0-w1`: built in the new image from
+  0aee0cfc5c, `lean.wasm` b838eea6… (M2's relink) and `lean.js` cfeb0559… (e4ef493's); check-link 0
+  undefined symbols; the funclet guard passes; e4ef493's tag still names `033dace1…`. gate-dir 86
+  ok, 0 FAIL: e4ef493's 83 and the cell's three. The cell: 24 spawns, none with `pthread_ptr` 0; the
+  panic after 18 of 48 tasks had started, at a heap of 1020 MiB; the table count 140,861 at the
+  first spawn, at the end and in the build's manifest; self-check 0.
+- The C test (B2: upstream's `test_pthread_create_nomem.c`, adapted, linked with mimalloc and with
+  dlmalloc): in the new image `pthread_create` returns 6 (EAGAIN) for a block it cannot allocate and
+  for a mailbox it cannot allocate, under both allocators: the mailbox check's first exercise. Built
+  in e4ef493's image the test fails, with mimalloc at its first assertion (`pthread_create` did not
+  return EAGAIN), with dlmalloc by a trap (memory access out of bounds).
+- Negative control (B4): the cell's exact run on the published e4ef493: 29 spawns, 5 with
+  `pthread_ptr` 0 (the first, the 25th spawn, at 2.2 s), then a trap (memory access out of bounds);
+  the count 0 at the end, self-check 1, no panic. The cell fails all three checks there.
+- In the release candidate (with 0050; `-build-v4.36.0-8143729`, gate-dir 87 ok): the same path, 24
+  spawns, none with `pthread_ptr` 0, the panic after 18 of 48 tasks at 1020 MiB, the table 140,813
+  (0050's core) at the first spawn, at the end and in the manifest, self-check 0.
+
+Not exercised: the ENOMEM branch (nothing in Emscripten 7.0.0 returns ENOMEM from `pthread_create`),
+and a browser run on a 0049 runtime (QED64's Chromium lane on the candidate is planned: below).
+
+**For consumers.** No API change. 0049 alone leaves `lean.js` byte-identical to e4ef493's (B1); the
+release's differs for 0050's reason (below). `lean.wasm` and the build id change.
+- A browser host that hooks the proxied exit sees exit 1 after a pthread's panic, as for any
+  out-of-memory panic, and a host's own call on the main runtime thread throws an `ExitStatus` when
+  the panic happens inside it; a Node host judges by the `INTERNAL PANIC` line (above).
+- Hosts keep their `pthread_ptr` 0 guard while any pin predates this patch (b081e7c, 0bf1fb2,
+  e4ef493). A tripwire reads the table's count through `_lean_wasm_symtab_stats(8)`, never at a
+  fixed address: of these three pins only e4ef493 keeps it at 0x400 (0x540 on 0bf1fb2, 0x520 on
+  b081e7c), a build may move it, and 0050 changes the count.
+- On a runtime from 0049 on, a host's `spawnThread` wrapper must not refuse a spawn by returning 6
+  (EAGAIN): thread.cpp turns any EAGAIN from `pthread_create` into the out-of-memory panic. QED64's
+  HARDENING #98 guard returns 6 only for `pthread_ptr` 0, which 0049 makes unreachable
+  (EMBED-RUNTIME.md §5).
+- This release's gate fails every runtime before 0049 on the `[0049]` checks (B4: e4ef493 fails all
+  three), and e4ef493 on `[0050]` too: gate an older pin with its own release's tools. From this
+  line a re-cut of e4ef493 stops, by value at the recipe check (its `Dockerfile` is not HEAD's), by
+  reference at its gate (`stage-release.sh`: "gate failed", exit 31): re-cut it from a branch off
+  its record commit (RELEASE.md).
+- Acceptance on the candidate (K8 row 18): the usual gates, plus one Chromium lane of QED64's
+  Phase 0 b3 at 6 GiB with the W1 heavy pass's spawn logging (S1), expecting no spawn with
+  `pthread_ptr` 0 and only clean deaths (exit, or RUNTIME_ABORTED from a failed `new`). lean4game's
+  F4 re-test logs each spawn's `pthread_ptr` and the table's count through
+  `_lean_wasm_symtab_stats(8)`.
+
+## 0050 — build: a stage2 core: native64's stage1 compiles the wasm build's core, and native64 gains a stage2 pass (8143729e52)
+
+**Why** (K8 row 19; the native experiment of 2026-11-30, `work/stage2-core-2026-11-30/NOTES.md`, and
+Phase 0, `work/phase0-2026-11-24/NOTES.md` §3, kernel-local). Upstream ships stage2 since v4.36.0
+(lean4 6216cc198b, #15637, "we no longer ship oleans built by stage0"). Until this patch the line
+stopped at stage1, so stage0, a snapshot of master, compiled its core library (Init, Std, Lean,
+Lake) and generated the C that `lean.wasm` runs. v4.36.0's stage0 (a58a3fea0e) has #15559 ("do not
+export realizations triggered only from proofs") without its revert #15655, which v4.36.0 and this
+line carry: in 454 of 2,584 core modules the exported constant names differed from stock (realized
+constants such as `eq_def`, match equations and splitters were private-only), and every core olean's
+header said `4.36.0-pre`, stage0's identity. A `module` file imports only the exported part, so
+`unfold` left matches unreduced where stock reduces them, and `Batteries.Data.Float.Lemmas` failed
+to build: no `import Mathlib` on this line.
+
+**What.** The build order inverts, and `native64.sh` runs in two passes around `build.sh`:
+- `native64.sh <tag> stage1`, first: native stage0 and stage1 of HEAD's commit (its `SRC_PATHS`
+  committed), configured by the new `docker-wasm64/configure-native64.sh` (native stage1's cmake
+  line, moved there). That script is in `SRC_PATHS`, as `configure-qed64.sh` is, because it now
+  configures `lean.wasm`'s core compiler. The pass compiles `native-src`, a detached worktree at
+  that commit, and refuses it with local changes in `SRC_PATHS`: they would be compiled into that
+  compiler, and the premise below could not see them. It records `native/STAGE1-COMMIT`.
+- `build.sh` mounts `native/` read-only at `/lean-native`, and `configure-qed64.sh` passes
+  `-DSTAGE1_PREV_STAGE=/lean-native/stage1`: native stage1 compiles the wasm build's core and
+  generates its C, and the wasm build builds no stage0 (`STAGE0_CMAKE_EXECUTABLE_SUFFIX=` stays: it
+  is stage1's `PREV_STAGE_CMAKE_EXECUTABLE_SUFFIX`). Its native stage1 must be built from the same
+  `SRC_PATHS` (the two commits may differ only outside them). It records that stage1's commit and
+  toolchain id in `PREV-STAGE` and refuses a build dir whose core another compiler wrote: Lake keys
+  the core build by `LEAN_GITHASH`, the same for every compiler of a commit, so it would replay that
+  core. It writes `BUILT-COMMIT` only when CMakeCache's `PREV_STAGE` is `/lean-native/stage1`.
+- `native64.sh <tag> stage2`, after `build.sh`: stage2, the same core compiled by the same stage1,
+  configured by the pass itself (the outer build's `stage2-cfgcmd.txt` plus
+  `LEAN_PLATFORM_TARGET=wasm64-unknown-emscripten`, `USE_GITHASH=OFF` and `LEANC_CC=emcc`, which
+  `make stage2` would drop). A `native/stage2` that another stage1 built is removed first
+  (`native/STAGE2-PREV` names the stage1 behind it). The pass checks stage2's identity, the premise
+  and the exported names (below), then writes `NATIVE-STAGE` (`stage2`) and `NATIVE-COMMIT` (the
+  wasm build's `BUILT-COMMIT`).
+- `mathlib-tree.sh` mounts `native/stage2` only (`native/stage1` is the core's bootstrap compiler,
+  whose own core stage0 compiled) and runs Lake with `LEAN_GITHASH=<STAGE2-STAMP>`, so a workspace
+  built on another core is rebuilt, not replayed. It removes `mathlib/MATHLIB-COMMIT` before
+  anything can rewrite the trees, and writes it again only after the trees check (below) passes on
+  every `*-tree`.
+- `stage-release.sh` ships `native/<NATIVE-STAGE>` as native64 (`native/stage1` in an import build
+  dir from before 0050) and, after packing, runs `core-pairing.py release`, strict, with no
+  override. `import-release.sh build` runs native64's stage1 pass first.
+
+No file under `src/` or `stage0/` changes: `lean.wasm` changes because its core's C is now native
+stage1's.
+
+**Checks.** `core-pairing.py` (new) has three:
+- `premise` (the stage2 pass): the wasm build's core and native stage2's are one, every facet
+  (`.olean`, `.olean.server`, `.olean.private`, `.ir`, `.ir.sig`) byte for byte, headers included,
+  and every generated `.c` but `lean_wasm_symtab.c`; and every core facet's header names Lean X.Y.Z
+  (`X.Y.Z-pre` means stage0 wrote it). It writes `native/STAGE2-STAMP`
+  (`qed64-<commit>-stage2-<16 hex>`, for the stage2 toolchain and its core) only when the text
+  changes: the text keys Lake (`LEAN_GITHASH`), and the file's mtime is the freshness line below.
+- `trees` (`mathlib-tree.sh`, every tree of the selection): a selected file whose path the core has
+  must be the wasm build's own bytes, and every other olean newer than `STAGE2-STAMP`: nothing
+  replayed from a build on another core.
+- `release` (`stage-release.sh`): every core artifact of every pack manifest, and native64's core
+  facets and generated C, are the runtime build's own files: never stage2 oleans beside a
+  stage0-compiled `lean.wasm`, or the reverse. A runtime whose core differs ships its own native64
+  and Mathlib (RELEASE-PIPELINE.md, "A kernel-only fix").
+
+`core-exports.py compare` (new; the stage2 pass, last): every core module's exported names (count
+and digest, from `core-exports/Dump.lean` run by stage2) must equal those of
+`core-exports/official-<tag>.tsv`. That reference is generated once per import by the official
+toolchain, called by path (`core-exports.py official`; v4.36.0's by 611c117bfa, 2,584 modules), and
+committed. Only the fork-patched modules of `core-exports/allow.txt` may differ (v4.36.0:
+Lean.CompactedRegion, Lean.CoreM, Lean.Elab.Frontend, Lean.Environment, Lean.Language.Lean,
+Lean.Server.FileWorker), and each entry must still be fork-patched, or it fails as stale: its source
+(`src/<M>.lean` or `src/lake/<M>.lean`) differs between the tag and `--rev`, the stage1 pass's
+commit. Since f373778471 that is a `git diff` from tree to tree; before, an entry whose file the
+working tree lacked was reported stale.
+
+**Gate** (`js/gate.mjs`, `[0050]`; probe `js/probes/module-unfold-core.lean`, the experiment's
+nine-line repro). It rides on the 0042 persistent run, last, with a cache entry of its own
+(`#[Init, Init.Data.OfScientific]`), so the gate gains no child. A `module` file's `unfold pack`
+must reduce the `match`, as stock does: on both passes, no error, and `trace_state`'s goal opens
+`⊢ (have actualMantissaBits`. Negative control on wasm: e4ef493's runtime compiles the probe with no
+error, but its goal stays `⊢ (match finite s m e h with` on both passes, so the check fails there
+(`work/stage2-release-2026-12-01/b4b-0050-negctl/`, kernel-local).
+
+**Measured** (the release candidate, `-build-v4.36.0-8143729`, built from 8143729e52 by
+`c-release.sh` on 2026-12-01; `work/stage2-release-2026-12-01/c-release.log`, kernel-local):
+- C1 native stage1 9.5 min, C2 `build.sh` 9 min, C3 the stage2 pass 9 min (each with a ccache seeded
+  from earlier builds), C4 gate-dir 41 min.
+- C1: Lean 4.36.0 for wasm64-unknown-emscripten. C2: CMakeCache's `PREV_STAGE` is
+  `/lean-native/stage1`; check-link finds 0 undefined symbols, and the funclet guard passes.
+- C3, the premise: 12,943 core facets and 2,592 generated C files identical between the wasm build
+  and native stage2, none on one side only; 0 headers not naming Lean 4.36.0. The exported names:
+  2,584 modules on both sides, 6 differ (the 6 allowed), none on one side only. The stamp is
+  `qed64-8143729e5280-stage2-54b88e35610003d1`.
+- C4: gate-dir 87 ok, 0 FAIL (0049's 86 and `[0050]`): `⊢ (have actualMantissaBits := m.log2; …` on
+  both passes. 0049's cell takes the same path as without 0050 (24 spawns, the panic after 18 of 48
+  tasks at 1020 MiB).
+- The 0039 table has 140,813 entries (140,861 with stage0's core). R10's `publicScope` for a
+  `module` file with `public import Lean` is 155,865 (149,895 on e4ef493 and on 0049 alone; stock
+  127,639: a superset, as 0042 allows). The legacy `decide` on `Nat.toDigits` still fails, a known
+  deviation (0042, "Unchanged on purpose": its body is only in `.olean.private`, which an import at
+  `.server` does not load).
+- `lean.js` is not byte-identical to e4ef493's (the plan had expected it to be): it has the same
+  length (117,883 B) and differs in 10 bytes, the 3 keys of `ASM_CONSTS`, the addresses of the
+  EM_ASM strings, which moved by -2,080 bytes with the data segment. The glue's code is unchanged
+  (S2 and S6 pass), but a `lean.js` pairs only with its own `lean.wasm`.
+- `import Mathlib` through `lean_wasm_compile` on the candidate runtime, with the 2026-11-30
+  experiment's whole-Mathlib tree (its core byte-identical to the candidate's): 11,125 modules and 0
+  errors on both passes, 13 s, 4.37 GB RSS (`d-release.sh` W0).
+
+Natively, on 2026-11-30 (the experiment, on e4ef4939d6's sources): stage2 built in 547 s; the core's
+IR compiled by stage0 and by stage1 differs in 22 of 2,126 modules (no named public function changes
+arity, borrow or type), and so do their generated C files; `lake build Mathlib` on stage2 compiled
+9,117 modules, 0 failed.
+
+**For consumers.** A new runtime (new build id; `lean.wasm`'s core C differs, and its 0039 table has
+140,813 entries) and every core olean changes (headers `4.36.0`, githash still ""). Adopt the whole
+release together: the runtime, every pack (with `mathlib-rest`, which needs this core: K8 row 20)
+and native64. Never mix a stage2-core runtime with packs, snapshots or a native64 of an older
+release, or the reverse: e4ef493 and this release both say Lean 4.36.0 with Mathlib fc4f59e577, and
+the Lean version is all that the pack-to-runtime rule compares (js/formats/README.md, "Pairing
+rules"), so pair them by release. Staging refuses such a mix (`core-pairing.py release`); a host
+that mixes them by hand binds IR to compiled code it does not describe. Every app rebakes its
+snapshots and recompiles against the release's packs, and a host that needs the stage2 core (all of
+Mathlib; stock's realized constants in a `module` file) floors `kernel.patch` at 0050. native64's
+githash is still "", the same as e4ef493's: a Lake workspace built with an earlier native64 must be
+rebuilt from clean (or built with its own `LEAN_GITHASH`), or Lake replays oleans compiled against
+the old core. In a build dir from this patch on, `native/stage1` is the bootstrap, which holds
+stage0's core: read `native/stage2` (`native/NATIVE-STAGE`). A kernel-only fix under `src/Init`,
+`src/Std`, `src/Lean`, `src/lake` or `stage0` now changes native stage1 and so the core's bytes: it
+needs native64's two passes and a Mathlib rebuild (RELEASE-PIPELINE.md, "A kernel-only fix").

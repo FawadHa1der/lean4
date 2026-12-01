@@ -183,17 +183,23 @@ base's build dir, `--match-runtime <base>/runtime/runtime-manifest.json`,
 base's notes again plus one for the re-cut. Then `SHA256SUMS` must differ from
 the base's only in `tools/` (and `release.json`). A release whose runtime was built
 with another toolchain image than the line's (a 6.0.5 one, from before the emsdk 7
-move) is re-cut from a branch off its record commit, so that the script records the
+move; since PATCHES 0049 also `lean-v4.36.0-e4ef493`, built in
+`qed64-toolchain:emsdk-7.0.0`, image id `sha256:033dace1…`) is re-cut from a branch
+off its record commit (e4ef493's is `880b63b665`), so that the script records the
 image its recipe names; that needs its images local (`qed64-toolchain:emsdk-6.0.5`
-and `emscripten/emsdk:6.0.5`, kept for this: the user's decision of 2026-11-19).
+and `emscripten/emsdk:6.0.5`, kept for this: the user's decision of 2026-11-19;
+`qed64-toolchain:emsdk-7.0.0`, kept for the same reason: 0049's recipe has a tag of
+its own, `qed64-toolchain:emsdk-7.0.0-0049`, so no build re-points it).
 
 `stage-release.sh` refuses to stage a runtime without a passing gate for that
 commit and that `lean.wasm`, a commit that is not on `qed64-wasm64` or carries
 another upstream tag, a dirty `wasm64-build/js`, a package version that does
 not name the release, or an already tagged id; by value also a runtime whose
 `docker-wasm64/Dockerfile` (at the last commit of its history to touch
-`docker-wasm64/`) names another base than the script's `BASE_IMG`, since the
-record's `docker` block describes one image; by reference also what the
+`docker-wasm64/`) names another base than the script's `BASE_IMG`, or is not
+HEAD's `Dockerfile`, the one the script's `IMG` is built from (since PATCHES 0049
+two recipes share `emscripten/emsdk:7.0.0`), since the record's `docker` block
+describes one image; by reference also what the
 section above lists. By value (since PATCHES 0050) also packs, or a native64, whose
 core files (Init, Std, Lean, Lake: every facet in a pack manifest, native64's lib/lean
 and generated C) are not the runtime build's own bytes (`core-pairing.py release`, no
