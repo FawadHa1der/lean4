@@ -18,7 +18,7 @@ owns the lanes inside its own repository. This file is the map and the order.
  [K5] native64 pass 2: stage2, the core again by [K3]'s  native64.sh <tag> stage2   ~12 min
                stage1; = the wasm core (bytes, C)?
                exports = official's?                     ── judgment: a new allowlist entry
- [K6] mathlib  Mathlib@vX.Y.Z with [K5]'s stage2 (only)  mathlib-tree.sh            hours
+ [K6] mathlib  Mathlib@vX.Y.Z with [K5]'s stage2 (only)  mathlib-tree.sh            ~2.5–3 h (all of Mathlib)
  [K7] release  stage + record + verify lean-vX.Y.Z-<k7>  import-release.sh release  ~20 min (RELEASE.md)
                        ▼
  [Q]  QED64        adopt-release.sh: fetch → umbrella → both bakes → promote (isolated tree) → test pyramid
@@ -171,36 +171,51 @@ wasm64-build/import-release.sh run v4.34.0      # or in two goes: import, then s
 python3 wasm64-build/core-exports.py official v4.34.0  # once per import, before stage2: the official toolchain (elan's,
                                                 #   run by path), then review core-exports/allow.txt; commit the TSV
 wasm64-build/native64.sh v4.34.0 stage2         # after build: the compiler that writes every shipped olean
-wasm64-build/mathlib-tree.sh v4.34.0            # Mathlib@v4.34.0 → <build dir>/mathlib/{essential,extra}-tree
+wasm64-build/mathlib-tree.sh v4.34.0            # Mathlib@v4.34.0 → <build dir>/mathlib/{essential,extra,rest}-tree
 wasm64-build/import-release.sh delta v4.34.0    # again before accept: every remaining entry needs its reason
 wasm64-build/import-release.sh accept v4.34.0   # LOCAL fast-forward of qed64-wasm64; prints the push command
 wasm64-build/import-release.sh release v4.34.0  # stage + verify the release; prints record/tag/publish commands
 ```
 
 The release (`RELEASE.md`) is what the apps consume: runtime chunks, the
-four packs of `js/packs.json` (`lean-core`, `mathlib-essential` and
+five packs of `js/packs.json` (`lean-core`, `mathlib-essential` and
 `mathlib-game-extra`, whose cut moved here from QED64's `import-packs.sh` with
 the same mounts, roots and release strings, `mathlib-essential` gaining five
-roots at v4.36.0; and `lean-lib`, the runtime build's own `lib/lean`, for
-Node), the native compiler, module lists and the `lean4-wasm64` tools, each
-byte under a digest in `release.json`.
+roots at v4.36.0; `mathlib-rest`, the rest of Mathlib, since PATCHES 0050; and
+`lean-lib`, the runtime build's own `lib/lean`, for Node), the native compiler,
+module lists and the `lean4-wasm64` tools, each byte under a digest in
+`release.json`.
 
-`mathlib-tree.sh` builds one Lake workspace and stages two trees:
+`mathlib-tree.sh` builds one Lake workspace and stages three trees:
 `essential-tree` = import closure of the profile roots (`mathlib-essential`'s
 `roots` in `js/packs.json`: three, and since v4.36.0 eight) + `CORE_ROOTS`
 (`Lean Std` — module-system Mathlib no longer pulls the core umbrellas in, and
 `import Lean` must keep resolving) minus `Init.*`; `extra-tree` = closure of
 the games' roots (`mathlib-extra-roots.txt`: since v4.36.0 lean4game's
 generated `wasm/mathlib-roots.txt`, copied byte for byte, with who imports
-each; see below) minus essential, an additive pack only
-the games mount (`mathlib-game-extra`). Both get the `deprecated_module` shims whose target is
-already inside them (`mathlib-select.py`): Mathlib moves modules and leaves
-the old name as a shim nothing imports, so a closure never contains one, and
-without them every file written against a pre-move name is refused where
-stock Lean only warns (v4.34.0: 80 + 4 shims added, 72 skipped, listed in
-`shims-skipped.txt`; `*-selection.json` carries `deprecatedShims`). Names
-whose shim upstream already deleted stay gone. `SELECT_ONLY=1` re-runs the
-selection over an existing build in seconds. `pack-set.mjs` records
+each; see below) minus essential, an additive pack the games mount
+(`mathlib-game-extra`); `rest-tree` = closure of `mathlib-rest`'s roots (the
+`Mathlib` umbrella) minus essential and extra: the rest of Mathlib
+(`mathlib-rest`), built by a `lake build` of its own after the other two.
+`lean-core` and the three Mathlib packs hold all of Mathlib: at v4.36.0, 668 +
+4,526 + 746 + 5,605 = 11,545 modules, of which `import Mathlib` loads 11,125
+(its closure, Init included); the other 420 are in essential: `Lean` and 416
+`Lean.*` modules that only its `Lean` root brings in (for `import Lean`), and 3
+`ImportGraph` shims. Essential and extra get the `deprecated_module` shims
+whose target is already inside them (`mathlib-select.py`): Mathlib moves
+modules and leaves the old name as a shim nothing imports, so a closure never
+contains one, and without them every file written against a pre-move name is
+refused where stock Lean only warns (v4.34.0: 80 + 4 shims added, 72 skipped,
+listed in `shims-skipped.txt`; `*-selection.json` carries `deprecatedShims`).
+`Mathlib.lean` imports every Mathlib shim, so the rest tree holds the others
+(v4.36.0: none skipped). Essential and extra, shims included, are selected
+exactly as without the rest roots, so their module lists do not change with it;
+and every `.lean` under `Mathlib/` must be in a tier, or the selection is
+refused (a stale `Mathlib.lean`). Names whose shim upstream already deleted
+stay gone. `SELECT_ONLY=1` re-runs the selection over an existing build in
+seconds; `MATHLIB_REST_ROOTS=` (empty) skips the whole-Mathlib build and the
+rest tree, for a trial or a release without `mathlib-rest` (then remove it from
+`js/packs.json`). `pack-set.mjs` records
 `js/packs.json`'s roots in the pack's manifest and refuses only a root the tree
 lacks, so cut the tree and stage the release from the same checkout
 (`mathlib-tree.sh` reads that checkout's `js/packs.json`;
@@ -241,7 +256,28 @@ another, as the gate does; run them from a checkout of that recipe. A build dir
 does not record its image, and `build.sh`'s default one is shared by every
 checkout: pass `QED64_BUILD_DIR` for a build of another recipe. Docker's VM
 needs ≥ 10 GB for the final `wasm-metadce` link and must not be shared with
-another build (silent rc-137 OOM kills).
+another build (silent rc-137 OOM kills). All of Mathlib at 6 threads fills a
+7.65 GiB VM when two heavy modules build side by side (v4.36.0:
+`SheafCohomology.MayerVietoris`, `ProjectiveSpectrum.Functor`), so
+`mathlib-tree.sh` resumes a `lake build` that lost a module to an OOM kill (rc
+137, or Lake's `Lean exited with code 137`) at 4 threads, then at 2
+(`MATHLIB_RESUME_THREADS`; never at the killed attempt's count or above), each
+attempt logged in `mathlib/lake-logs/`; any other failure stops it. All of
+Mathlib rebuilt on a new core (the stage2 trial, 2026-11-30): 9,117 modules,
+2 h 18 min at 6 threads plus a 77 s resume at 4.
+
+**All of Mathlib and NODEFS.** On this runtime a single NODEFS read or write of
+2^31 bytes or more still corrupts silently under Node (K8 row 17, deferred), and
+a whole-Mathlib snapshot's region is about 2.16 GB. No kernel step comes near
+that: the native steps never use NODEFS, `pack.mjs` streams one file at a time
+into 16 MiB parts, and the gate reads one olean-family file per NODEFS read (the
+largest ~13 MB). Two rules keep it so: no gate cell saves or loads a
+whole-Mathlib snapshot (the gate's whole-Mathlib cell `[WM]` only elaborates
+`import Mathlib` from `--mathlib-lib`), and no kernel step bakes one with this
+package's node-runner (`lean4-wasm64 run` with `--incr-save`,
+`--incr-header-save` or `--snapshot` has no size bound on this runtime). A
+consumer that bakes all of Mathlib splits its NODEFS transfers itself, as
+QED64's runner does (its HARDENING #96).
 
 **The core is a stage2 core (PATCHES 0050), as upstream ships since v4.36.0**
 (lean4 #15637). The build order inverts, and `native64.sh` runs in two passes:
@@ -324,7 +360,7 @@ the import's and, since v4.35, rebuilt a module's dependents only when its expor
 interface changed: 0042's `Environment.lean` change rebuilt 126 of 5,116 steps), gated
 (`import-release.sh gate-dir <K'>`, which writes `GATE-PASSED`; the gate also
 checks fixed stock-parity facts since R10 (its exact and snapshot cells and, from optional
-inputs, its Mathlib-header, resident FileWorker and covered cells) and
+inputs, its Mathlib-header, whole-Mathlib, resident FileWorker and covered cells) and
 asks the environment for its own facts: `isModule`, default privacy, meta
 attributes), released by value (RELEASE.md: by value only since 2026-11-01;
 `import-release.sh release vX.Y.Z --runtime <K'> --packs-from <dir of the kept

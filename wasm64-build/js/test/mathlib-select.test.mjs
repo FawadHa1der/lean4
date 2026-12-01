@@ -1,7 +1,9 @@
 // ../mathlib-select.py, the release's Mathlib selection, on synthetic Lake trees: a module header has
 // no size limit (until 2026-11-24 the script read only the first 20,000 characters of a file, which
 // cut a module name in two, or silently dropped the imports past the cut; Mathlib.lean's header is
-// about 476 KB, Mathlib/Tactic.lean's about 19.5 KB). The script needs python3; its tests skip without it.
+// about 476 KB, Mathlib/Tactic.lean's about 19.5 KB). The third tier (rest roots: mathlib-rest, the
+// rest of Mathlib) leaves essential and extra as they are without it, is disjoint from both, and
+// refuses a stale umbrella. The script needs python3; its tests skip without it.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -39,9 +41,10 @@ function lakeTree(modules) {
   return { root, ml, coreSrc, coreLib, out: path.join(root, "out") };
 }
 
-function run(t, mode, roots, extraRoots = "") {
+function run(t, mode, roots, extraRoots = "", restRoots = null) {
   fs.mkdirSync(t.out, { recursive: true });
-  return spawnSync(python, ["-I", SELECT, mode, t.ml, t.coreLib, t.coreSrc, t.out, roots, extraRoots], { encoding: "utf8" });
+  const rest = restRoots === null ? [] : [restRoots];
+  return spawnSync(python, ["-I", SELECT, mode, t.ml, t.coreLib, t.coreSrc, t.out, roots, extraRoots, ...rest], { encoding: "utf8" });
 }
 const listed = (t, name) => fs.readFileSync(path.join(t.out, `${name}-modules.txt`), "utf8").split("\n").filter(Boolean);
 
@@ -142,4 +145,95 @@ test("mathlib-select: a deprecated_module shim past 20,000 characters is still f
   const s = run(t, "select", "Mathlib.Tactic");
   assert.equal(s.status, 0, s.stderr);
   assert.deepEqual(listed(t, "essential"), ["Mathlib.Old", "Mathlib.Tactic", leaf(2)]);
+});
+
+// A Mathlib whose umbrella (Mathlib.lean, mk_all's list) imports its files: A is essential's root, B the
+// extra root, and only the umbrella reaches Sub.C (in a subdirectory, as nearly every Mathlib file is) and
+// D. A shim points into each tier: Old -> A (essential), OldB -> B (extra), OldC -> Sub.C, which the
+// umbrella imports, as Mathlib.lean imports every shim (rest, by closure), and OldD -> D, which it does
+// not (rest, by the shim rule).
+const shim = (target) => `module\npublic import ${target}\ndeprecated_module (since := "2026-12-01")\n`;
+const UMBRELLA_FILES = {
+  "Mathlib.A": "module\n",
+  "Mathlib.B": "module\nimport Mathlib.A\n",
+  "Mathlib.Sub.C": "module\nimport Mathlib.B\n",
+  "Mathlib.D": "module\n",
+  "Mathlib.Old": shim("Mathlib.A"),
+  "Mathlib.OldB": shim("Mathlib.B"),
+  "Mathlib.OldC": shim("Mathlib.Sub.C"),
+};
+function wholeMathlib(more = {}) {
+  const umbrella = `module\n\n${Object.keys(UMBRELLA_FILES).map((m) => `public import ${m}`).join("\n")}\n`;
+  return lakeTree({ Mathlib: umbrella, ...UMBRELLA_FILES, "Mathlib.OldD": shim("Mathlib.D"), ...more });
+}
+const read = (t, f) => fs.readFileSync(path.join(t.out, f), "utf8");
+const has = (t, f) => fs.existsSync(path.join(t.out, f));
+
+test("mathlib-select: a rest root leaves essential and extra (their shims included) as they are without it", { skip: noPython }, () => {
+  const t = wholeMathlib();
+  let r = run(t, "select", "Mathlib.A", "Mathlib.B");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(listed(t, "essential"), ["Mathlib.A", "Mathlib.Old"]);
+  assert.deepEqual(listed(t, "extra"), ["Mathlib.B", "Mathlib.OldB"]);
+  assert.deepEqual(read(t, "shims-skipped.txt").split("\n").filter(Boolean), ["Mathlib.OldC", "Mathlib.OldD"]);
+  const before = Object.fromEntries(["essential-modules.txt", "essential-selection.json", "extra-modules.txt", "extra-selection.json"]
+    .map((f) => [f, read(t, f)]));
+
+  // the umbrella imports Old and OldB: in one closure with it they would move to rest; they stay put
+  r = run(t, "select", "Mathlib.A", "Mathlib.B", "Mathlib");
+  assert.equal(r.status, 0, r.stderr);
+  for (const [f, text] of Object.entries(before)) assert.equal(read(t, f), text, `${f}, byte for byte`);
+  assert.deepEqual(listed(t, "rest"), ["Mathlib", "Mathlib.D", "Mathlib.OldC", "Mathlib.OldD", "Mathlib.Sub.C"]);
+  assert.deepEqual(JSON.parse(read(t, "rest-selection.json")).deprecatedShims, ["Mathlib.OldD"]);
+  assert.ok(has(t, "rest-tree/Mathlib.olean") && has(t, "rest-tree/Mathlib/Sub/C.olean") && has(t, "rest-tree/Mathlib/OldD.ir"),
+    "the rest tree: the umbrella, a nested module and the shim, every facet");
+  assert.ok(!has(t, "shims-skipped.txt"), "none skipped: the earlier run's list is removed");
+  assert.match(r.stdout, /^rest root Mathlib: each of the 8 modules under \S+\/Mathlib\/ is in a tier$/m);
+  const shims = run(t, "shims", "Mathlib.A", "Mathlib.B", "Mathlib");
+  assert.equal(shims.status, 0, shims.stderr);
+  assert.deepEqual(shims.stdout.split("\n").filter(Boolean), ["essential Mathlib.Old", "extra Mathlib.OldB", "rest Mathlib.OldD"]);
+  // each shim counted once: Old and OldB are in the whole closure too, but counted in their tiers
+  assert.match(shims.stderr, /^# shims: 4 found; 1 -> essential, 1 -> extra, 1 -> rest, 1 already in a closure, 0 skipped \(target outside\)$/m);
+
+  // without the rest roots again: the rest tree and its lists go, so nothing packs them as this run's
+  r = run(t, "select", "Mathlib.A", "Mathlib.B");
+  assert.equal(r.status, 0, r.stderr);
+  for (const f of ["rest-tree", "rest-modules.txt", "rest-selection.json"]) assert.ok(!has(t, f), `${f} removed`);
+  for (const [f, text] of Object.entries(before)) assert.equal(read(t, f), text, `${f}, byte for byte`);
+  assert.ok(has(t, "shims-skipped.txt"));
+
+  // and without the extra roots (mathlib-tree.sh's MATHLIB_EXTRA_ROOTS=): the extra tree and its lists go too
+  r = run(t, "select", "Mathlib.A");
+  assert.equal(r.status, 0, r.stderr);
+  for (const f of ["extra-tree", "extra-modules.txt", "extra-selection.json"]) assert.ok(!has(t, f), `${f} removed`);
+  for (const f of ["essential-modules.txt", "essential-selection.json"]) assert.equal(read(t, f), before[f], `${f}, byte for byte`);
+});
+
+test("mathlib-select: rest is disjoint from essential and extra; `lists` writes the lists and no tree", { skip: noPython }, () => {
+  const t = wholeMathlib();
+  const r = run(t, "lists", "Mathlib.A", "Mathlib.B", "Mathlib");
+  assert.equal(r.status, 0, r.stderr);
+  const all = ["essential", "extra", "rest"].flatMap((n) => listed(t, n));
+  assert.equal(new Set(all).size, all.length, `a module in two tiers: ${all.join(" ")}`);
+  assert.deepEqual(all.sort(), ["Mathlib", "Mathlib.OldD", ...Object.keys(UMBRELLA_FILES)].sort(), "every module under Mathlib/ and the umbrella, Init aside");
+  assert.equal(JSON.parse(read(t, "rest-selection.json")).files, null);
+  assert.deepEqual(fs.readdirSync(t.out).filter((f) => f.endsWith("-tree")), [], "lists mode stages no tree");
+  assert.match(r.stdout, /^rest: 5 modules \(1 deprecated-module shims\) \[lists only\]$/m);
+  // an unknown mode is refused, never taken for `select` (which links the build's oleans)
+  const bad = run(t, "list", "Mathlib.A", "Mathlib.B", "Mathlib");
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /^usage: mathlib-select\.py shims\|select\|lists /m);
+});
+
+test("mathlib-select: a stale umbrella (a module under Mathlib/ in no tier) is refused before anything is written", { skip: noPython }, () => {
+  // a file Mathlib.lean does not import (mk_all not re-run), in a subdirectory: the walk must recurse
+  const t = wholeMathlib({ "Mathlib.Sub.E": "module\n" });
+  const r = run(t, "select", "Mathlib.A", "Mathlib.B", "Mathlib");
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /^mathlib-select: not in any tier: 1 of the 9 modules under Mathlib\/ \(is Mathlib\.lean stale\?\), e\.g\. \['Mathlib\.Sub\.E'\]$/m);
+  assert.deepEqual(fs.readdirSync(t.out), [], "no tree and no list");
+  // without the rest roots the same checkout selects as before: only "all of Mathlib" needs every file
+  const ok = run(t, "select", "Mathlib.A", "Mathlib.B");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(listed(t, "essential"), ["Mathlib.A", "Mathlib.Old"]);
 });

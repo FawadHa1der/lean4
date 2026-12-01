@@ -17,8 +17,9 @@
 //     values with an explicit allowlist, in the exact cell (block 6's run) and the snapshot cell (an
 //     init.snap this gate bakes itself and loads as the browser does); with the optional inputs below,
 //     the Mathlib-header cell, the resident FileWorker and the covered cell (with their facts when the
-//     resident probe has --probe-file). An input left out prints a note: `gate --artifact <dir>` alone
-//     can still pass.
+//     resident probe has --probe-file); and, when --mathlib-lib holds the Mathlib umbrella (lean-core
+//     and the three Mathlib packs), the whole-Mathlib cell [WM]: `import Mathlib`, read and never saved.
+//     An input left out prints a note: `gate --artifact <dir>` alone can still pass.
 //  Static, first: the glue's pthread pool of 24 Workers (0019; QED64's edit hold counts on it).
 //  0039 (static checks first, the rest folded into the runs above): the JavaScript export contract
 //     and the glue surface hosts reach into (S2, S6 with K6's names on a line of their own: every
@@ -33,7 +34,9 @@
 // Usage: node gate.mjs --artifact <dir> [--mathlib-lib <olean tree>]
 //          [--resident-probe <QED64 checkout>/pipeline/snapshot/resident-probe.mjs [--resident-snap-dir <dir>]]
 //   --mathlib-lib: a complete olean tree paired with the artifact (Init through Mathlib: QED64's
-//   lib-tree-slim), mounted as the only library of block 7's Mathlib-header cell.
+//   lib-tree-slim), mounted as the only library of block 7's Mathlib-header cell, and of its
+//   whole-Mathlib cell when the tree holds Mathlib.olean (all of Mathlib: lean-core + mathlib-essential
+//   + mathlib-game-extra + mathlib-rest).
 //   --resident-probe: QED64's resident FileWorker driver (QED64's CLI-CONTRACT sets its tier; it runs from QED64's checkout, as it
 //   imports public/workers/worker-constants.js, the page's argv), run on the gate's own init.snap.
 //   --resident-snap-dir: a dir holding init.snap and mathlib.snap baked for this artifact (QED64's
@@ -55,7 +58,7 @@ function arg(name, fallback) {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log("usage: gate.mjs --artifact <dir> [--mathlib-lib <olean tree>] [--resident-probe <resident-probe.mjs> [--resident-snap-dir <dir>]]\nThe release gate: every check must print ok. run as: lean4-wasm64 gate   (or: node --stack-size=8192 gate.mjs)\n--mathlib-lib: a complete olean tree paired with --artifact (Init through Mathlib; QED64's lib-tree-slim): block 7's Mathlib-header cell\n--resident-probe: QED64's pipeline/snapshot/resident-probe.mjs, run from its checkout: block 7's resident FileWorker check on the gate's own init.snap\n--resident-snap-dir: a dir with init.snap and mathlib.snap baked for --artifact (the caller pairs them; a snapshot of another runtime fails or crashes the cell): block 7's covered cell (needs --resident-probe)\nwithout them those cells print a note and the gate can still pass\nexit codes: 0 GATE PASSED, 1 a check failed, 2 usage");
+  console.log("usage: gate.mjs --artifact <dir> [--mathlib-lib <olean tree>] [--resident-probe <resident-probe.mjs> [--resident-snap-dir <dir>]]\nThe release gate: every check must print ok. run as: lean4-wasm64 gate   (or: node --stack-size=8192 gate.mjs)\n--mathlib-lib: a complete olean tree paired with --artifact (Init through Mathlib; QED64's lib-tree-slim): block 7's Mathlib-header cell, and its whole-Mathlib cell when the tree holds Mathlib.olean\n--resident-probe: QED64's pipeline/snapshot/resident-probe.mjs, run from its checkout: block 7's resident FileWorker check on the gate's own init.snap\n--resident-snap-dir: a dir with init.snap and mathlib.snap baked for --artifact (the caller pairs them; a snapshot of another runtime fails or crashes the cell): block 7's covered cell (needs --resident-probe)\nwithout them those cells print a note and the gate can still pass\nexit codes: 0 GATE PASSED, 1 a check failed, 2 usage");
   process.exit(0);
 }
 // Every option takes a value; an unknown one is refused, so a removed or misspelt input never
@@ -701,7 +704,8 @@ gate([1, 2].every((p) => unfolded(modCase(UNFOLD_CORE[0], p))),
 // goes (a `>= stock` bound, the public scope, also passes the stock value). The cells: exact (block 6's run: an environment of wasmCompile's cache imported for another
 // file), snapshot (an init.snap this gate bakes itself and loads as the browser does, an EMPTY library
 // mounted, so every compile is served by the snapshot), and from the optional inputs Mathlib
-// (--mathlib-lib: a real `import Mathlib.…` header through lean_wasm_compile), resident
+// (--mathlib-lib: a real `import Mathlib.…` header through lean_wasm_compile), whole-Mathlib [WM]
+// (the same tree, when it holds the umbrella: `import Mathlib`), resident
 // (--resident-probe: QED64's FileWorker driver on the gate's init.snap) and covered
 // (--resident-snap-dir: the same driver on QED64's init + umbrella snapshots). An input left out
 // prints a note, never a FAIL.
@@ -896,6 +900,28 @@ try {
     for (const n of R10_MATHLIB) judgeR10("Mathlib", n, ml.caseOf);
     const mods = (n) => r10FactsOf(n, ml.caseOf(n))?.modules ?? "?";
     console.log(`note  [R10] Mathlib: ${mods("parity-legacy-mathlib")} modules for the legacy file, ${mods("parity-module-mathlib")} for the \`module\` file (stock: 2388; a \`module\` file 2380 at the command line's .exported, 2388 at the editor's .server)`);
+  }
+
+  // THE WHOLE-MATHLIB CELL [WM]: `import Mathlib` (probes/whole-mathlib.lean), every Mathlib module and
+  // what it imports (at v4.36.0 11,125 of the 11,545 modules of lean-core and the three Mathlib packs; the
+  // other 420, all in essential, are `Lean` and 416 Lean.* modules only `import Lean` needs, and 3
+  // ImportGraph shims), through lean_wasm_compile with --mathlib-lib the only library, when that tree
+  // holds the umbrella (a curated tree, an adoption's, does not: a note). Both passes; the second is
+  // served by wasmCompile's cache. It only reads, one olean-family file per NODEFS read (the largest
+  // ~13 MB), and saves nothing. NODEFS cannot move 2^31 bytes or more in one call (K8 row 17, deferred:
+  // the call "succeeds" with garbage), so two rules keep the kernel's steps under that limit: no gate cell
+  // saves or loads a whole-Mathlib snapshot (its region is ~2.16 GB), and no kernel step bakes one with
+  // this package's node-runner (`run` with --incr-save, --incr-header-save or --snapshot has no size
+  // bound on this runtime).
+  if (mathlibLib && fs.existsSync(path.join(mathlibLib, "Mathlib.olean"))) {
+    const wm = await r10Timed("whole-Mathlib cell", () => r10Run("whole-Mathlib", ["whole-mathlib"], ["--lib", mathlibLib], 1_800_000));
+    const wmFacts = [1, 2].map((p) => r10FactsOf("whole-mathlib", wm.caseOf("whole-mathlib", p)));
+    // closure(Mathlib) with Init: 11,125 modules at Mathlib v4.36.0 (fc4f59e577); a floor, as Mathlib grows
+    gate(wmFacts.every((f) => !!f && f.isModule === false && f.mathlibUse === true && f.modules >= 11000),
+      "[WM] whole-Mathlib cell: `import Mathlib` elaborates from --mathlib-lib through lean_wasm_compile, both passes (a legacy file, >= 11000 modules; nothing saved)",
+      wmFacts.map((f, i) => `#${i + 1} ${f ? `${f.modules} modules, isModule=${f.isModule}, mathlibUse=${f.mathlibUse}` : "no result"}`).join("; "));
+  } else {
+    console.log(`note  [WM] whole-Mathlib cell: skipped (${mathlibLib ? "--mathlib-lib holds no Mathlib.olean umbrella: a curated tree" : "no --mathlib-lib"})`);
   }
 
   // THE COVERED CELL: the same driver with --mathlib on QED64's init + umbrella snapshots: a legacy

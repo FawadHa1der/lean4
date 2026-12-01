@@ -1,10 +1,11 @@
 // pack-set.mjs over fake kernel build dirs (an import build and a later
 // runtime build): the selection, the placeholders per build, the compilers
 // record, the refusals before packing (Init in an Init-free tree, a module
-// shared by packs that must be disjoint, a root with no .olean, a tree that is
-// not its module list, a closedOver manifest absent from --out), the import
-// closure after packing (over oleans with real import tables), and the copy
-// fallback when a hard link cannot be made (EXDEV, simulated).
+// shared by packs that must be disjoint, with disjointFrom one pack or a list,
+// a root with no .olean, a tree that is not its module list, a closedOver
+// manifest absent from --out), the import closure after packing (over oleans
+// with real import tables), and the copy fallback when a hard link cannot be
+// made (EXDEV, simulated).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -31,6 +32,8 @@ const RUNTIME = "a8817d01f97227b1b04cc7d661b9e396f6ca8f34";
 // the list. The import fixtures give the first three edges of their own.
 const ROOTS = JSON.parse(fs.readFileSync(path.join(pkg, "packs.json"), "utf8")).packs.find((d) => d.id === "mathlib-essential").roots;
 assert.ok(ROOTS.length >= 3, `the import fixtures need three roots of mathlib-essential; packs.json gives ${ROOTS.length}`);
+// mathlib-rest's roots (the Mathlib umbrella), held by every fake rest tree in the same way
+const REST_ROOTS = JSON.parse(fs.readFileSync(path.join(pkg, "packs.json"), "utf8")).packs.find((d) => d.id === "mathlib-rest").roots;
 const oleanOf = (name) => `${name.split(".").join("/")}.olean`;
 const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // a module name or path inside a RegExp
 const putter = (dir) => (rel, bytes) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), bytes); };
@@ -47,7 +50,8 @@ function runtimeDir() {
   return { R, buildId: buildIdFromSha256(sha256Hex(wasm)) };
 }
 
-const ESSENTIAL_FILES = ["Mathlib.olean", ...ROOTS.map(oleanOf), "Lean.olean", "Std.olean"];
+const ESSENTIAL_FILES = [...ROOTS.map(oleanOf), "Lean.olean", "Std.olean"];
+const REST_FILES = [...REST_ROOTS.map(oleanOf), "Mathlib/Rest.olean"];
 function buildDir() {
   const K = mkdtemp("l4w-k-");
   const put = putter(K);
@@ -59,6 +63,8 @@ function buildDir() {
   put("mathlib/essential-modules.txt", `# mathlib-select's list\n${ESSENTIAL_FILES.map((f) => f.slice(0, -6).split("/").join(".")).join("\n")}\n\n`);
   put("mathlib/extra-tree/Mathlib/Extra.olean", Buffer.alloc(64, 3));
   put("mathlib/extra-modules.txt", "Mathlib.Extra\n");
+  for (const f of REST_FILES) put(`mathlib/rest-tree/${f}`, Buffer.alloc(64, 4));
+  put("mathlib/rest-modules.txt", `${REST_FILES.map((f) => f.slice(0, -6).split("/").join(".")).join("\n")}\n`);
   put("BUILT-COMMIT", `${BUILT}\n`);
   put("native/NATIVE-COMMIT", `${NATIVE}\n`);
   put("mathlib/MATHLIB-COMMIT", `${MATHLIB}\n`);
@@ -110,6 +116,13 @@ test("pack-set cuts every pack of packs.json from the import and the runtime bui
   const extra = manifest("mathlib-game-extra");
   assert.match(extra.pack.transport.parts[0].url, /^\/profiles\/mathlib-game-extra\.pack\.gzip\.[0-9a-f]{20}\.part-000$/);
   assert.deepEqual(extra.roots, []);
+  // mathlib-rest: the rest tree, after game-extra (it is closed over it), named as the other Mathlib packs
+  const rest = manifest("mathlib-rest");
+  assert.equal(rest.release, `mathlib-rest-${MATHLIB.slice(0, 7)}-${buildId}`);
+  assert.deepEqual(rest.roots, REST_ROOTS);
+  assert.deepEqual(Object.keys(rest.modules).sort(), REST_FILES.map((f) => f.slice(0, -6).split("/").join(".")).sort());
+  assert.equal(rest.workerfs.mountPoint, "/lib/lean/library");
+  assert.match(rest.pack.transport.parts[0].url, /^\/profiles\/mathlib-rest\.pack\.gzip\.[0-9a-f]{20}\.part-000$/);
   // lean-lib: the RUNTIME build's whole lib/lean, named after that build
   const lib = manifest("lean-lib");
   assert.deepEqual(Object.keys(lib.modules).sort(), ["Init", "Init.Prelude", "Lake", "Lake.Build", "LakeMain", "Lean", "LeanChecker", "LeanIR", "Leanc", "Std"]);
@@ -121,9 +134,10 @@ test("pack-set cuts every pack of packs.json from the import and the runtime bui
   const record = JSON.parse(fs.readFileSync(path.join(out, "pack-set.json"), "utf8"));
   assert.deepEqual(record.packs.map((p) => [p.id, p.build, p.compiler]), [
     ["lean-core", "import", BUILT], ["mathlib-essential", "import", NATIVE],
-    ["mathlib-game-extra", "import", NATIVE], ["lean-lib", "runtime", RUNTIME]]);
+    ["mathlib-game-extra", "import", NATIVE], ["mathlib-rest", "import", NATIVE], ["lean-lib", "runtime", RUNTIME]]);
   assert.deepEqual(record.packs[1].mathlib, { commit: MATHLIB });
-  assert.equal(record.packs[3].mathlib, undefined);
+  assert.deepEqual(record.packs[3].mathlib, { commit: MATHLIB });
+  assert.equal(record.packs[4].mathlib, undefined);
 });
 
 test("without --runtime-dir the runtime build is the import build", () => {
@@ -143,10 +157,45 @@ test("pack-set refuses Init in an Init-free tree and a module shared by disjoint
   assert.equal(r.status, 1);
   assert.match(r.stderr, /mathlib-essential: .* holds Init/);
   ({ K, put } = buildDir());
-  put("mathlib/extra-tree/Mathlib.olean", Buffer.alloc(8));
+  put(`mathlib/extra-tree/${oleanOf(ROOTS[0])}`, Buffer.alloc(8));
   r = run(["--build-dir", K, "--out", path.join(K, "p"), "--lean-version", "4.34.0", "--no-imports", "--only", "mathlib-game-extra"]);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /shares 1 module\(s\) with mathlib-essential, e\.g\. Mathlib\.olean/);
+  assert.match(r.stderr, new RegExp(`mathlib-game-extra: shares 1 module\\(s\\) with mathlib-essential, e\\.g\\. ${literal(oleanOf(ROOTS[0]))}`));
+  assert.ok(!fs.existsSync(path.join(K, "p")), "refused before writing anything");
+});
+
+test("disjointFrom as a list: mathlib-rest is checked against essential and game-extra; a bad or empty list is refused", () => {
+  const { K, put } = buildDir();
+  put(`mathlib/rest-tree/${oleanOf(ROOTS[0])}`, Buffer.alloc(8)); // essential's
+  put("mathlib/rest-tree/Mathlib/Extra.olean", Buffer.alloc(8)); // game-extra's
+  const args = ["--build-dir", K, "--out", path.join(K, "p"), "--lean-version", "4.34.0", "--no-imports"];
+  let r = run(args);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, new RegExp(`mathlib-rest: shares 1 module\\(s\\) with mathlib-essential, e\\.g\\. ${literal(oleanOf(ROOTS[0]))}`));
+  assert.match(r.stderr, /mathlib-rest: shares 1 module\(s\) with mathlib-game-extra, e\.g\. Mathlib\/Extra\.olean/);
+  assert.doesNotMatch(r.stderr, /mathlib-game-extra: shares/, "game-extra is still checked against essential only");
+  assert.ok(!fs.existsSync(path.join(K, "p")), "refused before writing anything");
+
+  // every entry must be another pack of packs.json; an empty list checks nothing, so it is refused too
+  const defs = JSON.parse(fs.readFileSync(path.join(pkg, "packs.json"), "utf8"));
+  const restDef = defs.packs.find((d) => d.id === "mathlib-rest");
+  const withDisjoint = (v) => {
+    restDef.disjointFrom = v;
+    fs.writeFileSync(path.join(K, "packs.json"), JSON.stringify(defs));
+    return run([...args, "--packs", path.join(K, "packs.json"), "--only", "lean-core,mathlib-essential,mathlib-game-extra,mathlib-rest"]);
+  };
+  r = withDisjoint(["mathlib-essential", "nope", "mathlib-rest", 7]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  for (const bad of ['"nope"', '"mathlib-rest"', "7"]) assert.match(r.stderr, new RegExp(`mathlib-rest: disjointFrom ${literal(bad)} is not another pack of packs\\.json`));
+  assert.doesNotMatch(r.stderr, /cannot check disjointness/, "a refused entry is not looked up");
+  r = withDisjoint([]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /mathlib-rest: disjointFrom is an empty list/);
+  // the single-pack form still works: the shared module is reported, nothing else about the definition
+  r = withDisjoint("mathlib-game-extra");
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /mathlib-rest: shares 1 module\(s\) with mathlib-game-extra/);
+  assert.doesNotMatch(r.stderr, /disjointFrom|with mathlib-essential/);
   assert.ok(!fs.existsSync(path.join(K, "p")), "refused before writing anything");
 });
 

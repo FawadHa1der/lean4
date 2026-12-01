@@ -20,7 +20,7 @@ directory.
 | Path | What | From |
 |---|---|---|
 | `runtime/` | the runtime manifest (twice: mutable name and `runtime-manifest.<buildId>.json`), `lean.js` + `lean.wasm` as 16 MiB chunks, the other files of the build's `bin/` (`leanmake`) | the gated runtime build (`build/stage1/bin`), `chunk-runtime.mjs` |
-| `profiles/` | the library packs, manifests + gzip transport parts (`pack-set.mjs` per `js/packs.json`): `lean-core` (Init) and `mathlib-essential` (Lean, Std, the Mathlib closure), from which the sites compile and bake (browsers load snapshots; QED64's pages read no pack since 2026-11), for the games `mathlib-game-extra`; for Node `lean-lib`, the runtime build's own whole `lib/lean` (Init, Std, Lean, Lake, …) — the tree the gate ran on | the import build; `lean-lib` from the runtime build |
+| `profiles/` | the library packs, manifests + gzip transport parts (`pack-set.mjs` per `js/packs.json`): `lean-core` (Init) and `mathlib-essential` (Lean, Std, the Mathlib closure), from which the sites compile and bake (browsers load snapshots; QED64's pages read no pack since 2026-11), for the games `mathlib-game-extra`; since PATCHES 0050 `mathlib-rest`, the rest of Mathlib (`lean-core` and the three Mathlib packs are all of it, for a site that serves it whole); for Node `lean-lib`, the runtime build's own whole `lib/lean` (Init, Std, Lean, Lake, …) — the tree the gate ran on | the import build; `lean-lib` from the runtime build |
 | `native64/native64.tar.gz` | the native linux/aarch64 compiler of the same line (`bin/`, `include/`, `share/`, `lib/lean/`) — the compiler that writes every shipped Mathlib olean; it runs in the toolchain image (a native link needs `LEAN_CC=gcc`: the shipped `leanc` defaults to emcc) | `native64.sh` |
 | `lists/` | module lists and selection records of the Mathlib packs | `mathlib-tree.sh` |
 | `tools/` | the `lean4-wasm64` package tarball | `npm pack` of `wasm64-build/js` at a committed tree |
@@ -71,7 +71,8 @@ runtime-only release by value, as `lean-v4.34.0-41ec565` and
 `lean-v4.34.0-e1a79c1` were: `--runtime <K'>`, with the tag's import build dir
 (`QED64_BUILD_DIR`, default `../wasm64-lean-kernel-build-<tag>`) for native64
 and the lists, and `--packs-from` a dir holding only the kept browser packs
-(`lean-core`, `mathlib-essential`, `mathlib-game-extra`: their transport bytes
+(`lean-core`, `mathlib-essential`, `mathlib-game-extra` and, since 0050,
+`mathlib-rest`: their transport bytes
 copied, not re-packed; since PATCHES 0050 only while `<K'>`'s core is
 byte for byte theirs, which needs an import built since 0050: staging
 checks). `lean-lib` is always packed from `<K'>`: staging
@@ -127,7 +128,7 @@ printed manual fallback reads: the R2 lists `<id>.r2-objects.txt` /
 
 A **runtime release by reference** releases a new runtime of the same tag — a
 kernel-only fix — without its import build dir: the base's import-built packs
-(`lean-core`, `mathlib-essential`, `mathlib-game-extra`), `native64` and lists
+(every pack but `lean-lib`: `lean-core` and the Mathlib packs), `native64` and lists
 stay valid when none of the stdlib's sources changed, and are shared. It needs
 the runtime's own gated build dir (`GATE-PASSED` for its `BUILT-COMMIT` and
 `lean.wasm`, as a release by value; staging does not gate again, and

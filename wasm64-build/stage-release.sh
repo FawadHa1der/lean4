@@ -641,7 +641,7 @@ say "native64.tar.gz: $NBYTES bytes"
 
 # ---------- lists ----------
 rm -rf "$REL/lists"; mkdir -p "$REL/lists"
-for f in essential-modules.txt extra-modules.txt essential-selection.json extra-selection.json; do
+for f in essential-modules.txt extra-modules.txt rest-modules.txt essential-selection.json extra-selection.json rest-selection.json; do
   if [ -f "$K/mathlib/$f" ]; then cp -p "$K/mathlib/$f" "$REL/lists/"; fi
 done
 

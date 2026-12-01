@@ -6,7 +6,7 @@
 //
 // <K> is the import's build directory (import-release.sh build + native64.sh +
 // mathlib-tree.sh): build/stage1/{bin/lean.wasm, lib/lean}, BUILT-COMMIT,
-// native/NATIVE-COMMIT, mathlib/{essential-tree, extra-tree, MATHLIB-COMMIT}.
+// native/NATIVE-COMMIT, mathlib/{essential-tree, extra-tree, rest-tree, MATHLIB-COMMIT}.
 // <R> is the released runtime's build directory (default <K>; a kernel-only fix
 // releases its own build with the import's packs). --build-dir may be the
 // runtime's own build dir when only runtime-built packs are cut (--only
@@ -95,6 +95,14 @@ for (const d of packs) {
   if (!["import", "runtime"].includes(d.build)) problems.push(`${d.id}: build must be "import" or "runtime"`);
   if (!["wasm", "native64"].includes(d.compiler)) problems.push(`${d.id}: compiler must be "wasm" or "native64"`);
   if (d.modulesList !== undefined && typeof d.modulesList !== "string") problems.push(`${d.id}: modulesList must be a path`);
+  // disjointFrom: one pack id, or a list of them (mathlib-rest is disjoint from essential AND game-extra)
+  if (d.disjointFrom !== undefined) {
+    const others = [d.disjointFrom].flat();
+    if (!others.length) problems.push(`${d.id}: disjointFrom is an empty list (name the packs, or leave it out)`);
+    for (const o of others) {
+      if (typeof o !== "string" || o === d.id || !order.includes(o)) problems.push(`${d.id}: disjointFrom ${JSON.stringify(o)} is not another pack of packs.json`);
+    }
+  }
   if (d.closedOver !== undefined && !Array.isArray(d.closedOver)) { problems.push(`${d.id}: closedOver must be a list of pack ids`); continue; }
   // the closure is checked as each pack is packed: what it is closed over must
   // be in <out> by then — packed earlier in this run, or there already
@@ -153,14 +161,15 @@ for (const d of packs) {
   const mine = oleans(src, d.include);
   const modules = new Set(mine.map(moduleOf));
   if (d.disjointFrom) {
-    const other = defs.packs.find((o) => o.id === d.disjointFrom);
-    const otherSrc = other && path.join(dirOf(other), other.from);
-    if (!otherSrc || !fs.existsSync(otherSrc)) problems.push(`${d.id}: cannot check disjointness, ${d.disjointFrom}'s source is missing`);
-    else {
-      const paths = new Set(mine);
+    const paths = new Set(mine);
+    if (!paths.size) problems.push(`${d.id}: ${src} holds no .olean files`);
+    for (const otherId of [d.disjointFrom].flat()) {
+      const other = defs.packs.find((o) => o.id === otherId && o.id !== d.id);
+      if (!other) continue; // refused above: not another pack of packs.json
+      const otherSrc = path.join(dirOf(other), other.from);
+      if (!fs.existsSync(otherSrc)) { problems.push(`${d.id}: cannot check disjointness, ${otherId}'s source is missing`); continue; }
       const shared = oleans(otherSrc, other.include).filter((m) => paths.has(m));
-      if (shared.length) problems.push(`${d.id}: shares ${shared.length} module(s) with ${d.disjointFrom}, e.g. ${shared.slice(0, 3).join(", ")}`);
-      if (!paths.size) problems.push(`${d.id}: ${src} holds no .olean files`);
+      if (shared.length) problems.push(`${d.id}: shares ${shared.length} module(s) with ${otherId}, e.g. ${shared.slice(0, 3).join(", ")}`);
     }
   }
   for (const inc of d.include ?? []) if (!fs.existsSync(path.join(src, inc))) problems.push(`${d.id}: ${d.from}/${inc} missing`);

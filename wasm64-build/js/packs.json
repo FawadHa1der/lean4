@@ -1,6 +1,6 @@
 {
   "schema": "lean4-wasm64.packs/v1",
-  "about": "The library packs of a release and how each is cut (RELEASE.md). Read by pack-set.mjs. `build`: which build directory holds the source — `import` (the release's import build: its wasm64 stage1 lib/lean, native64, the Mathlib trees) or `runtime` (the released runtime's own build, which differs from the import after a kernel-only fix). `compiler`: whose compiler wrote the oleans — `wasm` (that build's lib/lean, its BUILT-COMMIT: since PATCHES 0050 written by native64's stage1 of that commit's sources, the stage2 core whose C lean.wasm runs; before, by stage0) or `native64` (the import's NATIVE-COMMIT: native/stage2 since 0050, whose core is the wasm build's byte for byte). Mount points, roots and release strings of lean-core and mathlib-essential are those QED64 has served since v4.33, except that mathlib-essential's roots gained five at v4.36.0 (K8 row 9: small modules the apps' files import); re-packing the v4.34.0 import with them as they were then (mathlib-essential's three roots) reproduces the served raw packs byte for byte. Placeholders: {leanVersion}, {buildId} and {commit12} (of the pack's build directory), {mathlib7}. Checks, refused before packing: every root has its <root path>.olean in the tree (`include`: in the selection); `excludesInit`: the tree holds no Init; `disjointFrom`: no .olean path in both trees; `modulesList` (relative to the import build directory, one module per line, blank and # lines ignored — the selection mathlib-tree.sh wrote): exactly the modules of the tree. Checked after packing: `closedOver` (pack ids, [] = self-closed) — every import of every module is a module of this pack or of those packs, whose manifests are read from --out (packed earlier in the same run — so listed before it here — or copied there first).",
+  "about": "The library packs of a release and how each is cut (RELEASE.md). Read by pack-set.mjs. `build`: which build directory holds the source — `import` (the release's import build: its wasm64 stage1 lib/lean, native64, the Mathlib trees) or `runtime` (the released runtime's own build, which differs from the import after a kernel-only fix). `compiler`: whose compiler wrote the oleans — `wasm` (that build's lib/lean, its BUILT-COMMIT: since PATCHES 0050 written by native64's stage1 of that commit's sources, the stage2 core whose C lean.wasm runs; before, by stage0) or `native64` (the import's NATIVE-COMMIT: native/stage2 since 0050, whose core is the wasm build's byte for byte). Mount points, roots and release strings of lean-core and mathlib-essential are those QED64 has served since v4.33, except that mathlib-essential's roots gained five at v4.36.0 (K8 row 9: small modules the apps' files import); re-packing the v4.34.0 import with them as they were then (mathlib-essential's three roots) reproduces the served raw packs byte for byte. Placeholders: {leanVersion}, {buildId} and {commit12} (of the pack's build directory), {mathlib7}. Checks, refused before packing: every root has its <root path>.olean in the tree (`include`: in the selection); `excludesInit`: the tree holds no Init; `disjointFrom` (a pack id, or a list of them): no .olean path in both this tree and one of theirs; `modulesList` (relative to the import build directory, one module per line, blank and # lines ignored — the selection mathlib-tree.sh wrote): exactly the modules of the tree. Checked after packing: `closedOver` (pack ids, [] = self-closed) — every import of every module is a module of this pack or of those packs, whose manifests are read from --out (packed earlier in the same run — so listed before it here — or copied there first).",
   "packs": [
     {
       "id": "lean-core",
@@ -51,7 +51,22 @@
       "disjointFrom": "mathlib-essential",
       "modulesList": "mathlib/extra-modules.txt",
       "closedOver": ["lean-core", "mathlib-essential"],
-      "about": "Closure of the games' roots (mathlib-extra-roots.txt) minus mathlib-essential minus Init: an additive pack only the games mount."
+      "about": "Closure of the games' roots (mathlib-extra-roots.txt) minus mathlib-essential minus Init: an additive pack the games mount (all of Mathlib, with mathlib-rest, mounts it too)."
+    },
+    {
+      "id": "mathlib-rest",
+      "build": "import",
+      "from": "mathlib/rest-tree",
+      "mount": "/lib/lean/library",
+      "roots": ["Mathlib"],
+      "urlPrefix": "/profiles/",
+      "release": "mathlib-rest-{mathlib7}-{buildId}",
+      "compiler": "native64",
+      "excludesInit": true,
+      "disjointFrom": ["mathlib-essential", "mathlib-game-extra"],
+      "modulesList": "mathlib/rest-modules.txt",
+      "closedOver": ["lean-core", "mathlib-essential", "mathlib-game-extra"],
+      "about": "The rest of Mathlib: the closure of the Mathlib umbrella (every Mathlib module, its deprecated_module shims included) minus mathlib-essential, mathlib-game-extra and Init (mathlib-tree.sh, which reads the roots from here, builds it in a lake build of its own); written by native64. lean-core + mathlib-essential + mathlib-game-extra + mathlib-rest is all of Mathlib: an additive pack for the consumers that serve all of it (QED64's opt-in entry); no other consumer fetches it. Needs a stage2 core (PATCHES 0050): on a stage0-compiled one Batteries.Data.Float.Lemmas, and with it the Batteries and Mathlib umbrellas, does not build."
     },
     {
       "id": "lean-lib",

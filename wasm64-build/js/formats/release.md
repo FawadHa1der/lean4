@@ -54,7 +54,7 @@ is placed on that commit — the pinned tree contains its own digest root.
 
 | Field | Meaning |
 |---|---|
-| `id` | `lean-core`, `mathlib-essential`, `mathlib-game-extra`, `lean-lib` (`js/packs.json`) |
+| `id` | `lean-core`, `mathlib-essential`, `mathlib-game-extra`, `mathlib-rest` (since PATCHES 0050: with the three before it, all of Mathlib), `lean-lib` (`js/packs.json`) |
 | `manifest` | `profiles/<id>.manifest.json` |
 | `release` | the manifest's `content.release` string |
 | `modules` | number of modules in the manifest |
@@ -90,7 +90,7 @@ file is the base's. `profiles/lean-lib.*` means the `lean-lib` pack's files as
 `profiles/lean-lib.pack.gzip.*`, not any pack whose id starts with `lean-lib.`. A tools re-cut ships new tools for the base's runtime; a
 runtime release by reference ships a new runtime of a later kernel commit with
 its own `lean-lib` (that build's `lib/lean`), and keeps the base's
-import-built packs (`lean-core`, `mathlib-essential`, `mathlib-game-extra`),
+import-built packs (every pack but `lean-lib`: `lean-core` and the Mathlib packs),
 `native64` and lists. Its id is a first cut's, `lean-<tag>-<kernel7>`, never
 `-r<N>`: every reader takes `-r<N>` to mean "the first cut's runtime, other
 tools", and rule 5 binds the id's kernel to `kernel.commit`. "By reference" is
