@@ -370,7 +370,7 @@ stage_runtime_by_reference() {
   DRIFT="$(node "$SBR" pairing "$BASE_REC_FILE" "$C")" \
     || die "the runtime at ${C:0:10} cannot share $BASE_REC_ID's packs, native64 and lists (reason above)"
   if [ -n "$DRIFT" ] && [ -z "$STDLIB_DRIFT" ]; then
-    die "the stdlib's sources changed since the base's kernel ${BASE_K:0:10} ($(printf '%s\n' "$DRIFT" | wc -l | tr -d ' ') files, e.g. $(printf '%s\n' "$DRIFT" | head -3 | paste -sd ' ' -)): the shared packs' oleans of those modules would lag this runtime's library further than the base's notes record. If that is harmless (the runtime runs its own compiled code for them), say why: --stdlib-drift <note>, which is recorded in notes"
+    die "the stdlib's sources changed since the base's kernel ${BASE_K:0:10} ($(printf '%s\n' "$DRIFT" | wc -l | tr -d ' ') files, e.g. $(printf '%s\n' "$DRIFT" | head -3 | paste -sd ' ' -)): the shared packs' oleans of those modules would lag this runtime's library further than the base's notes record, and since PATCHES 0050 these sources also build the core's compiler (native stage1), so the shared core oleans and IR may not describe this runtime's compiled code in any core module, changed or not (a release by value compares the core's bytes; RELEASE.md: by value only). If that is harmless, say why: --stdlib-drift <note>, which is recorded in notes"
   elif [ -n "$DRIFT" ]; then
     NOTES+=("$STDLIB_DRIFT")
   elif [ -n "$STDLIB_DRIFT" ]; then
@@ -435,7 +435,14 @@ K7="${C:0:7}"; ID="lean-$TAG-$K7${RECUT:+-r$RECUT}"
 ! git rev-parse -q --verify "refs/tags/$ID" >/dev/null || die "tag $ID exists: that release is cut and immutable (re-cut with --recut <n>)"
 for f in native/NATIVE-COMMIT mathlib/MATHLIB-COMMIT; do hex40 "$K/$f" || die "$K/$f missing or not 40 hex"; done
 NATIVE="$(tr -d ' \n\r' < "$K/native/NATIVE-COMMIT")"; MATHLIB="$(tr -d ' \n\r' < "$K/mathlib/MATHLIB-COMMIT")"
-[ -x "$K/native/stage1/bin/lean" ] || die "$K/native/stage1/bin/lean missing (native64.sh $TAG)"
+# which native compiler the import build dir ships: stage2 since 0050 (native64.sh writes NATIVE-STAGE),
+# stage1 in an import build dir from before it. That core is stage0's, so it pairs (the core pairing,
+# below) only with a runtime whose core stage0 compiled too, and from this line that is an unreleased
+# build from before 0050 (0049 alone, K8 row 18): the docker guard below refuses every runtime built
+# before 0049, e4ef493 included (an older release is re-cut from a branch off its record commit, RELEASE.md)
+NS="$(tr -d ' \n\r' 2>/dev/null < "$K/native/NATIVE-STAGE" || echo stage1)"
+case "$NS" in stage1|stage2) ;; *) die "$K/native/NATIVE-STAGE says '$NS'" ;; esac
+[ -x "$K/native/$NS/bin/lean" ] || die "$K/native/$NS/bin/lean missing (native64.sh $TAG)"
 git cat-file -e "$NATIVE^{commit}" 2>/dev/null || die "native commit $NATIVE is not in this repository"
 [ -z "$(git status --porcelain -- wasm64-build/js wasm64-build/PATCHES.md)" ] || die "wasm64-build/js or PATCHES.md has uncommitted changes: the tools tarball and the patch id come from HEAD — commit them first"
 TOOLS_COMMIT="$(git rev-parse HEAD)"
@@ -583,6 +590,16 @@ node -e '
   const packs = order.map((id) => { const p = all.find((x) => x.id === id); if (!p) throw new Error(`no record for ${id}`); return p; });
   fs.writeFileSync(`${base}.pack-set.json`, JSON.stringify({ packs }, null, 2) + "\n");' "$JS/packs.json" "$OUT/$ID"
 
+# ---------- the core's pairing (0050) ----------
+# lean.wasm runs compiled code for every core module (Init, Std, Lean, Lake): C its build generated with
+# its core. Every core file a pack ships, and native64's core and generated C, must be that build's own
+# (sha256), or the browser binds IR to code it does not describe, and Mathlib is compiled against another
+# core: never stage2 oleans beside a stage0-compiled lean.wasm, or the reverse. Strict, no override: a
+# runtime whose core is not the packs' ships its own native64 and Mathlib. Before native64's tarball.
+say "== core pairing"
+python3 -I "$REPO/wasm64-build/core-pairing.py" release --runtime "$R/build/stage1" --native "$K/native/$NS" --profiles "$REL/profiles" \
+  || die "the packs or native64 do not pair with $R's lean.wasm (above): a runtime whose core differs from theirs (its stdlib sources, or the native stage1 that compiled it, changed) needs its own native64 stage2 and Mathlib (RELEASE-PIPELINE.md, \"A kernel-only fix\")"
+
 # ---------- native64 ----------
 say "== native64"
 mkdir -p "$REL/native64"
@@ -595,7 +612,7 @@ TREE="$(node -e '
     const p = path.join(d, e.name); const st = fs.lstatSync(p);
     if (e.isDirectory()) walk(p); else h.update(`${path.relative(root, p)}\0${st.size}\0${st.mtimeMs}\n`);
   } })(root);
-  console.log(h.digest("hex"));' "$K/native/stage1")"
+  console.log(h.digest("hex"));' "$K/native/$NS")"
 STAMP="native=$NATIVE tree=$TREE mtime=$MTIME image=$IMAGE_ID"
 if [ ! -s "$REL/native64/native64.tar.gz" ] || [ "$(cat "$OUT/$ID.native64.stamp" 2>/dev/null)" != "$STAMP" ]; then
   rm -f "$REL/native64/native64.tar.gz" "$OUT/$ID.native64.stamp"
@@ -605,7 +622,7 @@ if [ ! -s "$REL/native64/native64.tar.gz" ] || [ "$(cat "$OUT/$ID.native64.stamp
   # defaults to emcc, so a native link needs LEAN_CC=gcc). Then a smoke, one command per
   # line so set -e sees each: unpack fresh, run lean, elaborate a file against its own Init.
   docker run --rm -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -v "$K/native/stage1":/n:ro -v "$REL/native64":/o "$IMG" bash -c "
+    -v "$K/native/$NS":/n:ro -v "$REL/native64":/o "$IMG" bash -c "
       set -euo pipefail; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       cd /n && tar --sort=name --mtime=@$MTIME --owner=0 --group=0 --numeric-owner --format=gnu \
         -cf - bin include share lib/lean | gzip -n -9 > /o/native64.tar.gz.partial

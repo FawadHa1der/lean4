@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the Mathlib olean tree the two apps ship, with the native64 compiler of
-# this kernel commit (native64.sh), and stage the "essential" selection as one
+# this kernel commit (native64.sh's stage2: its core is the wasm runtime's own, a
+# stage2 core since PATCHES 0050), and stage the "essential" selection as one
 # flat olean tree for the release's packs (below).
 #
 #   wasm64-build/mathlib-tree.sh <tag>          # Mathlib at the SAME tag as Lean, e.g. v4.34.0
@@ -78,13 +79,24 @@ ROOTS="$MATHLIB_ROOTS ${MATHLIB_EXTRA_ROOTS:-}"
 CORE_ROOTS="${CORE_ROOTS-Lean Std}"
 THREADS="${LEAN_NUM_THREADS:-6}"      # fd exhaustion + an 8 GiB Docker VM: keep it modest
 NATIVE="$BD/native"
-[ -x "$NATIVE/stage1/bin/lean" ] || { echo "mathlib-tree: no native64 compiler in $NATIVE — run native64.sh $TAG" >&2; exit 1; }
+# native64's stage2 (0050): the compiler the release ships, whose core native64 checked against the
+# wasm build's (bytes and C) and official's (exported names)
+[ "$(cat "$NATIVE/NATIVE-STAGE" 2>/dev/null)" = stage2 ] && [ -x "$NATIVE/stage2/bin/lean" ] && [ -s "$NATIVE/STAGE2-STAMP" ] \
+  || { echo "mathlib-tree: no checked native64 stage2 in $NATIVE — run native64.sh $TAG stage2" >&2; exit 1; }
+# Lake keys a toolchain by its githash alone: "" for every compiler of this line (USE_GITHASH=OFF), and
+# core oleans never enter a module trace, so a workspace built on another core would be REPLAYED. The
+# stamp names this stage2 toolchain and its core (native64.sh): Lake's override, `lean` ignores it.
+LAKE_GITHASH="$(cat "$NATIVE/STAGE2-STAMP")"
 # One recipe per import: Lake, git and ProofWidgets' Node build run in HEAD's $IMG, which must be the
 # recipe native64 was built with (native64.sh's rule; the image's Node builds ProofWidgets' JS)
 NC="$(cat "$NATIVE/NATIVE-COMMIT" 2>/dev/null || true)"
 [ -n "$NC" ] && git -C "$REPO" diff --quiet "$NC" HEAD -- docker-wasm64 \
   || { echo "mathlib-tree: docker-wasm64 at HEAD is not native64's recipe (${NC:-no $NATIVE/NATIVE-COMMIT}; $IMG): run this from a checkout of that recipe" >&2; exit 1; }
 W="$BD/mathlib"; ML="$W/mathlib4"; mkdir -p "$W"
+# MATHLIB-COMMIT marks finished trees (stage-release.sh, pack-set.mjs): it goes before anything can
+# rewrite them and is written again only after the trees guard below passes, so a run that stops (a
+# failed guard included) never leaves an earlier run's marker beside trees it rewrote
+rm -f "$W/MATHLIB-COMMIT"
 
 echo "=== [1/4] Mathlib $MATHLIB_REV ==="
 if [ ! -d "$ML/.git" ]; then
@@ -101,12 +113,15 @@ t = re.sub(r'(require "leanprover-community" / "proofwidgets"[^\n]*\n)(?:  with 
 if t != s: open(p, "w").write(t); print("lakefile: ProofWidgets errorOnBuild guard removed")
 PY
 
+# Only native/stage2 is mounted: native/stage1 beside it is the core's bootstrap compiler, whose own
+# core stage0 compiled, and no check below can tell which compiler built Mathlib (Mathlib oleans of
+# either say Lean $TAG). A run that named /native/stage1 finds no `lean` and fails loudly.
 run() {
   docker run --rm \
-    -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=$THREADS" \
-    -e "PATH=/native/stage1/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    -v "$NATIVE":/native:ro -v "$W":/work -w /work/mathlib4 \
-    "$IMG" bash -lc "export PATH=/native/stage1/bin:\$PATH; git config --global --add safe.directory '*'; $1"
+    -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=$THREADS" -e "LEAN_GITHASH=$LAKE_GITHASH" \
+    -e "PATH=/native/stage2/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    -v "$NATIVE/stage2":/native/stage2:ro -v "$W":/work -w /work/mathlib4 \
+    "$IMG" bash -lc "export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; $1"
 }
 echo "=== [2/4] lake build ($ROOTS) — hours ==="
 # SELECT_ONLY=1 re-runs just the selection over an existing build
@@ -122,7 +137,7 @@ LEAN
 [ -n "${SELECT_ONLY:-}" ] || run "lake env lean .qed64-smoke.lean"
 
 SELECT=(python3 "$REPO/wasm64-build/mathlib-select.py")
-ARGS=("$ML" "$NATIVE/stage1/lib/lean" "$REPO/src" "$W" "$MATHLIB_ROOTS $CORE_ROOTS" "${MATHLIB_EXTRA_ROOTS:-}")
+ARGS=("$ML" "$NATIVE/stage2/lib/lean" "$REPO/src" "$W" "$MATHLIB_ROOTS $CORE_ROOTS" "${MATHLIB_EXTRA_ROOTS:-}")
 echo "=== [4a/4] deprecated-module shims ==="
 # Old module names survive a Mathlib move only as `deprecated_module` shims that
 # nothing imports, so no root pulls them in: build the ones whose target is
@@ -133,5 +148,14 @@ if [ -n "${SHIMS// /}" ]; then
 fi
 echo "=== [4b/4] selection ==="
 "${SELECT[@]}" select "${ARGS[@]}"
+# Freshness (0050): a selected file of a core module must be the wasm build's own bytes (the core
+# lean.wasm's C came from; native64 checked native/stage2's against it), and every other olean must
+# be newer than the stage2 stamp: nothing replayed from a build on another core. (The core's own
+# oleans are older than stage2/bin/lean by construction: compared by content, never by time.) Every
+# <tier>-tree there is checked, whichever tiers the selection wrote: each is a pack's source.
+TREES=(); for t in "$W"/*-tree; do [ ! -d "$t" ] || TREES+=("$t"); done
+[ ${#TREES[@]} -gt 0 ] || { echo "mathlib-tree: the selection wrote no tree in $W" >&2; exit 1; }
+python3 -I "$REPO/wasm64-build/core-pairing.py" trees "${TREES[@]}" --core "$BD/build/stage1/lib/lean" --after "$NATIVE/STAGE2-STAMP" \
+  || { echo "mathlib-tree: the selected trees are not this build's core plus oleans compiled on it (above)" >&2; exit 1; }
 git -C "$ML" rev-parse HEAD > "$W/MATHLIB-COMMIT"
 echo "MATHLIB TREE COMPLETE — $W/essential-tree ($(cat "$W/MATHLIB-COMMIT" | cut -c1-10))"

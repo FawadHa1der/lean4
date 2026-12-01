@@ -49,8 +49,12 @@ wasm64-build/import-release.sh release v4.34.0                      # the import
 #     --match-runtime wasm64-lean-fable/qed64/public/runtime/runtime-manifest.json --note …
 # a kernel-only fix: build it (build.sh records BUILT-COMMIT for a clean tree), gate it, release it
 # by value (below): native64 and the lists from the tag's import build dir, the kept browser packs copied
-QED64_BUILD_DIR=<K'> wasm64-build/build.sh && wasm64-build/import-release.sh gate-dir <K'>
-wasm64-build/import-release.sh release v4.34.0 --runtime <K'> --packs-from <dir of the kept browser packs> --note …
+# (since PATCHES 0050 the build's core is compiled by its own native stage1: build that first; staging
+# refuses the kept packs if the fix changed the core's bytes, and always those of an import built before
+# 0050, e4ef493 and older, whose core stage0 compiled: RELEASE-PIPELINE.md, "A kernel-only fix")
+QED64_BUILD_DIR=<K'> wasm64-build/native64.sh <tag> stage1 && QED64_BUILD_DIR=<K'> wasm64-build/build.sh \
+  && wasm64-build/import-release.sh gate-dir <K'>
+wasm64-build/import-release.sh release <tag> --runtime <K'> --packs-from <dir of the kept browser packs> --note …
 ```
 
 Options: `--packs-from <dir>` copies packs a site already serves (their
@@ -68,7 +72,9 @@ runtime-only release by value, as `lean-v4.34.0-41ec565` and
 (`QED64_BUILD_DIR`, default `../wasm64-lean-kernel-build-<tag>`) for native64
 and the lists, and `--packs-from` a dir holding only the kept browser packs
 (`lean-core`, `mathlib-essential`, `mathlib-game-extra`: their transport bytes
-copied, not re-packed). `lean-lib` is always packed from `<K'>`: staging
+copied, not re-packed; since PATCHES 0050 only while `<K'>`'s core is
+byte for byte theirs, which needs an import built since 0050: staging
+checks). `lean-lib` is always packed from `<K'>`: staging
 refuses a copied one whose `gitRevision` is not that build's. A tools-only fix
 is a re-cut by value (below). The release id (`lean-<tag>-<kernel7>[-rN]`) and
 the patch id (`kernel.patch`, `NNNN[a-z]`, which consumers compare) keep their
@@ -160,6 +166,10 @@ Staging by reference refuses, besides what any staging refuses (below):
   - staging only: any change to the stdlib's sources (`src/Init`, `src/Std`,
     `src/Lean`, `src/lake`, `stage0`) unless `--stdlib-drift <note>` says why
     it is harmless (the note is recorded; given with no change, it is refused).
+    Since PATCHES 0050 these sources also build the core's compiler (native
+    stage1), so such a change can reach every core module's compiled code, not
+    only the changed modules', and this path compares no bytes: a release by
+    value does (`core-pairing.py release`).
 
 The recipe, olean-format and ancestry guards have no override: their fallback
 is a full import (RELEASE-PIPELINE.md). `--packs-from`, `--match-runtime` and
@@ -183,7 +193,12 @@ not name the release, or an already tagged id; by value also a runtime whose
 `docker-wasm64/Dockerfile` (at the last commit of its history to touch
 `docker-wasm64/`) names another base than the script's `BASE_IMG`, since the
 record's `docker` block describes one image; by reference also what the
-section above lists. By value, when native64 (and so the packs it compiled)
+section above lists. By value (since PATCHES 0050) also packs, or a native64, whose
+core files (Init, Std, Lean, Lake: every facet in a pack manifest, native64's lib/lean
+and generated C) are not the runtime build's own bytes (`core-pairing.py release`, no
+override): a kernel-only fix whose core's bytes changed (with its stdlib sources, or
+with the native stage1 that compiled it) ships its own native64 and Mathlib, not
+kept packs (RELEASE-PIPELINE.md). By value, when native64 (and so the packs it compiled)
 comes from an import build dir whose recipe is not the runtime's, a note in
 the record says so. It writes `../wasm64-lean-kernel-release/<id>/` and,
 beside it, the release config (`<id>.config.json`) and the verification report

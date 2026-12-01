@@ -4,14 +4,22 @@
 # build, 2026-11-17, with the toolchain image, ccache and build dir new: ~15 min; the
 # v4.36.0 import on emsdk 6.0.5, 2026-11-19: ~22 min for the libraries, in a run that
 # stopped before the link, and ~5 min more for steps 4b-5b, the export list, the link
-# and the funclet guard), less warm.
+# and the funclet guard), less warm. Since PATCHES 0050 no native stage0 is built here
+# (about 5 of those minutes): the previous stage is native64's stage1.
 # Build tree and ccache live OUTSIDE the repo (BUILD_DIR, default sibling
 # <repo>-build) so the checkout stays clean.
+#
+# The core library (Init, Std, Lean, Lake) is compiled, and its C generated, by
+# native64's stage1 of THESE sources (configure-qed64.sh STAGE1_PREV_STAGE): a stage2
+# core, as upstream ships since v4.36.0. Run `native64.sh <tag> stage1` into the same
+# BUILD_DIR first (import-release.sh build does); it is mounted read-only at
+# /lean-native. native64's stage2 pass then compiles the same core with the same
+# stage1 and must reproduce this build's lib/lean and lib/temp/*.c byte for byte.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build}"
 IMG=qed64-toolchain:emsdk-7.0.0-0049
-mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache"
+NATIVE_DIR="$BUILD_DIR/native"
 # what this build is of: written at the end only if the sources were clean at the
 # start and the end, unchanged between the two commits, and the binary embeds that
 # commit (a gate and a release name the commit, so a dirty build has none)
@@ -23,6 +31,27 @@ SRC_PATHS=(src stage0 docker-wasm64 CMakeLists.txt CMakePresets.json wasm64-buil
 clean_sources() { [ -z "$(git -C "$REPO" status --porcelain -- "${SRC_PATHS[@]}")" ]; }
 START_COMMIT=""; clean_sources && START_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
 docker info >/dev/null 2>&1 || { echo "build.sh: Docker is not running (open -a Docker); nothing touched" >&2; exit 30; }
+# The previous stage: native64's stage1 of these sources (nothing is touched before these checks). Its
+# commit need not be this one: as at the end, docs or tools may be committed between the two builds, so
+# the two commits' SRC_PATHS are compared (native64.sh's stage2 pass compares them so too).
+[ -x "$NATIVE_DIR/stage1/bin/lean" ] \
+  || { echo "build.sh: no native stage1 in $NATIVE_DIR: run QED64_BUILD_DIR=$BUILD_DIR wasm64-build/native64.sh <tag> stage1 first (the core's compiler since 0050); nothing touched" >&2; exit 1; }
+NS1_COMMIT="$(tr -d ' \n\r' 2>/dev/null < "$NATIVE_DIR/STAGE1-COMMIT" || true)"
+if [ -n "$START_COMMIT" ] && ! { [[ "$NS1_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+     && git -C "$REPO" diff --quiet "$NS1_COMMIT" "$START_COMMIT" -- "${SRC_PATHS[@]}" 2>/dev/null; }; then
+  echo "build.sh: native stage1 in $NATIVE_DIR was built from ${NS1_COMMIT:-an unrecorded commit}, whose sources (${SRC_PATHS[*]}) are not ${START_COMMIT:0:10}'s: run native64.sh <tag> stage1 at this commit; nothing touched" >&2; exit 1
+fi
+[ -n "$START_COMMIT" ] || echo "build.sh: note: dirty sources; the core is compiled by native stage1 ${NS1_COMMIT:-unrecorded}"
+NS1_ID="$(python3 -I "$REPO/wasm64-build/core-pairing.py" toolchain-id "$NATIVE_DIR/stage1")"
+# Lake keys the core build by LEAN_GITHASH (stdlib.make: the stage0 tree hash, or "" where git
+# cannot run in the container), the same for every compiler of a commit, and the compiler's own
+# oleans never enter a trace: a core compiled by another native stage1 (or, in a build dir from
+# before 0050, by stage0) would be REPLAYED, not rebuilt
+if [ -d "$BUILD_DIR/build/stage1/lib/lean" ] && [ "$(sed -n 2p "$BUILD_DIR/PREV-STAGE" 2>/dev/null)" != "$NS1_ID" ]; then
+  echo "build.sh: $BUILD_DIR/build/stage1's core was compiled by $( [ -f "$BUILD_DIR/PREV-STAGE" ] && echo "another native stage1 ($(sed -n 1p "$BUILD_DIR/PREV-STAGE" | cut -c1-10))" || echo "stage0 (a build dir from before 0050)"), and Lake would replay it: use a fresh QED64_BUILD_DIR (or remove build/stage1/lib and build/stage1/.lake there); nothing touched" >&2; exit 1
+fi
+mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache"
+printf '%s\n%s\n' "${NS1_COMMIT:-unrecorded}" "$NS1_ID" > "$BUILD_DIR/PREV-STAGE"
 echo "=== [1/5] docker image ==="
 docker build -t "$IMG" "$REPO/docker-wasm64"
 run() {
@@ -30,12 +59,13 @@ run() {
     -v "$REPO":/lean4 \
     -v "$BUILD_DIR/build":/build \
     -v "$BUILD_DIR/ccache":/root/.ccache \
+    -v "$NATIVE_DIR":/lean-native:ro \
     -e EM_COMPILER_WRAPPER=ccache \
     "$IMG" bash -lc "git config --global --add safe.directory /lean4 && $1"
 }
 echo "=== [2/5] configure (outer) ==="
 run "/lean4/docker-wasm64/configure-qed64.sh"
-echo "=== [3/5] stage1-configure (builds native stage0 first) ==="
+echo "=== [3/5] stage1-configure (its previous stage: native64's stage1, /lean-native/stage1) ==="
 run "make -C /build stage1-configure -j12"
 echo "=== [4/5] stage1 libraries ==="
 # the first step that rewrites the artifact (lib/lean, then bin): its old identity and gate
@@ -79,6 +109,9 @@ run "/lean4/wasm64-build/check-eh-funclets.sh /build/stage1 /build/eh-funclet-ch
 EMBEDDED="$(sed -n 's/^#define LEAN_GITHASH "\([0-9a-f]*\)".*/\1/p' "$BUILD_DIR/build/stage1/githash.h" 2>/dev/null || true)"
 if [ -n "$START_COMMIT" ] && clean_sources && git -C "$REPO" diff --quiet "$START_COMMIT" HEAD -- "${SRC_PATHS[@]}" \
    && { [ -z "$EMBEDDED" ] || [ "$EMBEDDED" = "$START_COMMIT" ]; }; then
+  # the core this binary's C came from was native stage1's (configure-qed64.sh): say so, or record nothing
+  grep -q '^PREV_STAGE:[A-Z]*=/lean-native/stage1$' "$BUILD_DIR/build/stage1/CMakeCache.txt" \
+    || { echo "build.sh: build/stage1 was not configured with native64's stage1 as its previous stage: no BUILT-COMMIT" >&2; exit 1; }
   echo "$START_COMMIT" > "$BUILD_DIR/BUILT-COMMIT"
   echo "BUILD COMPLETE (${START_COMMIT:0:10}) — gate it: wasm64-build/import-release.sh gate-dir $BUILD_DIR"
 else

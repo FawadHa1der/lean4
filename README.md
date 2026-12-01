@@ -358,38 +358,45 @@ and the tools. Build only to change the runtime itself.
   to continue).
 - **At least 10 GB of memory for the Docker VM**, with no other build in it.
   With less, the final link is killed silently (exit 137).
-- **Disk:** about 6 GB of build directory for a runtime build. The clone and
+- **Disk:** about 11 GB of build directory for a runtime build, about 6 of it
+  the native stage1 (with its stage0) that compiles its core (PATCHES 0050). The clone and
   the Docker image come on top: GitHub reports the repository at about
   6.5 GiB, and the emsdk image is about 3.5 GB. A full upstream import, with
-  `native64` and Mathlib, takes about 16 GB of build directory; budget 40 GB.
+  `native64` (its stage2, about 5 GB more) and Mathlib, takes about 21 GB of build
+  directory; budget 40 GB.
 - `git`, `bash`, `python3`, `nm` (Apple's works; on Linux, `llvm-nm`), and
   Node 24 or newer.
 - Network on the first run (the `emscripten/emsdk:7.0.0` image, system
-  packages, libuv).
+  packages, libuv; for the native stage1, CaDiCaL and leantar).
 - **Time:** about 15 to 30 minutes from cold on a 14-core Apple M-series machine:
   about 15 for the first emsdk 7.0.0 build (v4.35.0's sources, 2026-11-17, with
   the toolchain image, ccache and build directory new; the emsdk image pulled
   before), about 27 for the v4.36.0 import on emsdk 6.0.5 (2026-11-19, ccache
   and build directory new: 22 for the libraries, in a run that stopped at
   `Lean.Shell` before the link, and about 5 more for the export list, the link
-  and the funclet guard); less with a warm ccache. The gate takes about 35
-  minutes.
+  and the funclet guard); less with a warm ccache. Since PATCHES 0050 the native
+  stage1 that compiles the runtime's core library comes first: about 20 more
+  minutes from cold (2026-11-19), less warm. The gate takes about 35 minutes.
 
 **Build and gate**
 
 ```bash
 git clone --branch qed64-wasm64 https://github.com/FawadHa1der/lean4.git wasm64-lean-kernel
 cd wasm64-lean-kernel
+QED64_BUILD_DIR="$PWD/../wasm64-lean-kernel-build" wasm64-build/native64.sh v4.36.0 stage1   # first: the core's compiler
 wasm64-build/build.sh                                                  # builds into ../wasm64-lean-kernel-build
 wasm64-build/import-release.sh gate-dir ../wasm64-lean-kernel-build    # the release gate; writes GATE-PASSED
 ```
 
 - Build from a **clean, committed** tree. `build.sh` records `BUILT-COMMIT`
   only then, and the gate refuses a build without it. For an experiment on
-  uncommitted changes, run the gate directly:
+  uncommitted changes, `native64.sh … stage1` still needs a clean tree: build
+  it at the last commit first, and `build.sh` then compiles your changed
+  sources' core with it (it prints a note) and records no `BUILT-COMMIT`. Run
+  the gate directly:
   `node --stack-size=8192 wasm64-build/js/gate.mjs --artifact ../wasm64-lean-kernel-build/build/stage1`.
-- To build elsewhere, set `QED64_BUILD_DIR` to an absolute path, and pass the
-  same directory to `gate-dir`.
+- To build elsewhere, set `QED64_BUILD_DIR` to an absolute path, for
+  `native64.sh` and `build.sh` alike, and pass the same directory to `gate-dir`.
 - The runtime is `build/stage1/bin/lean.{js,wasm}`, with its library in
   `build/stage1/lib/lean`. Try it with the in-tree tools, which need no
   install:

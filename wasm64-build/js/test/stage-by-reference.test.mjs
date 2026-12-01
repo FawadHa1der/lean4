@@ -113,7 +113,8 @@ test("pairing: what it asks git, and a kernel whose other C++ changed shares the
     ["diff", "--name-only", k, K0040, "--", ...STDLIB_SOURCES],
   ]);
   assert.deepEqual(OLEAN_FORMAT, ["src/include/lean/lean.h", "src/runtime/object.h", "src/runtime/compact.h", "src/runtime/compact.cpp", "src/library/module.cpp"]);
-  // the stdlib's sources: the library's modules, Lake's (mathlib-game-extra carries Lake.Util.Casing) and stage0, the compiler that compiles them
+  // the stdlib's sources: the library's modules, Lake's (mathlib-game-extra carries Lake.Util.Casing) and stage0: until 0050 the
+  // compiler that compiles them, since 0050 the one that builds it (native64's stage1)
   assert.deepEqual(STDLIB_SOURCES, ["src/Init", "src/Init.lean", "src/Std", "src/Std.lean", "src/Lean", "src/Lean.lean", "src/lake", "stage0"]);
 });
 

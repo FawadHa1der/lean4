@@ -1,0 +1,10 @@
+# Core modules whose EXPORTED constant names may differ from the official toolchain's (core-exports.py
+# compare, run by native64.sh stage2). Only modules the fork patches: an entry whose source no longer
+# differs from the imported tag's fails the check (stale). One per line: <module> <why>.
+# v4.36.0 (stage2 experiment, 2026-11-30: these 6 of 2,584 modules, and no other, differ):
+Lean.CompactedRegion     fork-patched (snapshot save/load, compacted regions)
+Lean.CoreM               fork-patched (stack guard 0036; its error code 0044)
+Lean.Elab.Frontend       fork-patched (the browser frontend paths)
+Lean.Environment         fork-patched (0042 import levels; legacy-olean tolerance)
+Lean.Language.Lean       fork-patched (covering-environment header resolution, 0032)
+Lean.Server.FileWorker   fork-patched (resident FileWorker 0032/0033/0037/0042; refusal text 0046)

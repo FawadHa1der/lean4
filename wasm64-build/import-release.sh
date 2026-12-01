@@ -9,7 +9,9 @@
 #                                                    # paths where <rev> (import/<tag>) is not the tag merged with
 #                                                    # the line's own changes: run it before the first build, and
 #                                                    # again before accept
-#   wasm64-build/import-release.sh build   <tag>     # Docker stage1 build into ../wasm64-lean-kernel-build-<tag>
+#   wasm64-build/import-release.sh build   <tag>     # native64.sh <tag> stage1, then the Docker wasm build into
+#                                                    # ../wasm64-lean-kernel-build-<tag> (its core compiled by that
+#                                                    # native stage1: a stage2 core, PATCHES 0050)
 #   wasm64-build/import-release.sh gate    <tag>     # release gate on that artifact (writes GATE-PASSED)
 #   wasm64-build/import-release.sh gate-dir <build dir>
 #                                                    # the same gate on any build dir (a kernel-only fix)
@@ -259,11 +261,21 @@ cmd_build() {
   mkdir -p "$bd"
   # a COPY of an older build's ccache is a fine seed; never share one live
   if [ ! -d "$bd/ccache" ] && [ -n "${QED64_CCACHE_SEED:-}" ] && [ -d "$QED64_CCACHE_SEED" ]; then cp -R "$QED64_CCACHE_SEED" "$bd/ccache"; fi
+  if [ ! -d "$bd/ccache-native" ] && [ -n "${QED64_CCACHE_NATIVE_SEED:-}" ] && [ -d "$QED64_CCACHE_NATIVE_SEED" ]; then cp -R "$QED64_CCACHE_NATIVE_SEED" "$bd/ccache-native"; fi
+  # the previous stage first (0050): native64's stage1 of this commit compiles the wasm build's core
+  local nlog="$bd/native64-stage1-$(date +%Y%m%d-%H%M%S).log"
+  say "native stage1 into $bd/native (log: $nlog) — ~20 min cold (2026-11-19), less warm"
+  if ! QED64_BUILD_DIR="$bd" bash "$REPO/wasm64-build/native64.sh" "$tag" stage1 >"$nlog" 2>&1; then
+    tail -20 "$nlog" || true
+    die "native64 stage1 failed — $nlog" 30
+  fi
   local log="$bd/build-$(date +%Y%m%d-%H%M%S).log"
   say "building into $bd (log: $log) — ~15-30 min cold on 14 cores"
   rm -f "$bd/GATE-PASSED"
   if ! QED64_BUILD_DIR="$bd" bash "$REPO/wasm64-build/build.sh" >"$log" 2>&1; then
-    grep -nE "error:|Error [0-9]|Killed|FAILED" "$log" | tail -20 || true
+    # build.sh's own refusals too (^build.sh:), e.g. a core another native stage1 compiled after a fix
+    # under src (RELEASE-PIPELINE.md, judgment point 3)
+    grep -nE "error:|Error [0-9]|Killed|FAILED|^build\.sh:" "$log" | tail -20 || true
     die "build failed — $log" 30
   fi
   # a rebuild can 'succeed' around a failed target and leave a stale binary
@@ -365,7 +377,7 @@ cmd_run() {
     || die "delta failed (above): fix that and run again, or build and gate by hand ($0 build $tag; $0 gate $tag)"
   cmd_build "$tag"
   cmd_gate "$tag"
-  say "kernel side done. Before accept: '$0 delta $tag' again, every entry with its reason (the merge message or a fix commit), and the drift review done; then the downstream lanes in wasm64-build/RELEASE-PIPELINE.md"
+  say "kernel side done. Next: wasm64-build/native64.sh $tag stage2, then mathlib-tree.sh $tag. Before accept: '$0 delta $tag' again, every entry with its reason (the merge message or a fix commit), and the drift review done; then the downstream lanes in wasm64-build/RELEASE-PIPELINE.md"
 }
 
 case "${1:-}" in

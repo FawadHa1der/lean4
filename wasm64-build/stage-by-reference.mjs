@@ -73,9 +73,11 @@ export const OLEAN_FORMAT = Object.freeze(["src/include/lean/lean.h", "src/runti
 /**
  * The sources of the shared packs' library modules (src/Init, src/Std, src/Lean; src/lake: the
  * Lake.* modules a pack may carry, such as mathlib-game-extra's Lake.Util.Casing) and of the
- * compiler that compiles them and names their auxiliary declarations (stage0). A change since the
- * base's kernel is drift: the shared oleans lag this runtime's compiled code. It needs
- * --stdlib-drift <why that is harmless>.
+ * compiler that compiles them and names their auxiliary declarations: stage0 until PATCHES 0050;
+ * since, native64's stage1, which stage0 builds from these same sources, so a change to them can
+ * reach every core module, not only the changed ones. A change since the base's kernel is drift:
+ * the shared oleans lag this runtime's compiled code. It needs --stdlib-drift <why that is
+ * harmless>. (A release by value compares the core's bytes instead: core-pairing.py release.)
  */
 export const STDLIB_SOURCES = Object.freeze(["src/Init", "src/Init.lean", "src/Std", "src/Std.lean", "src/Lean", "src/Lean.lean", "src/lake", "stage0"]);
 

@@ -11,10 +11,14 @@ owns the lanes inside its own repository. This file is the map and the order.
  [K1] import   merge the tag on import/vX.Y.Z            import-release.sh import   ── judgment: conflicts
  [K2] drift    review files both sides changed           import-release.sh drift    ── judgment: review
       delta    merge = the tag + the line's own edits?   import-release.sh delta    ── judgment: account for each; again before accept
- [K3] build    wasm64 stage1 in Docker (own build dir)   import-release.sh build    ~15–30 min cold
+ [K3] build    native64 pass 1 (native stage0 + stage1), import-release.sh build    ~20 min + ~15–30 min cold
+               then wasm64 in Docker, its core compiled  (native64.sh <tag> stage1 + build.sh; less warm)
+               by that stage1 (no stage0 there)
  [K4] gate     numBits / proof / error / PARSE / resident import-release.sh gate     ~35–45 min
- [K5] native64 same commit, native linux, wasm64 target  native64.sh                ~1 h
- [K6] mathlib  Mathlib@vX.Y.Z with [K5], essential tree  mathlib-tree.sh            hours
+ [K5] native64 pass 2: stage2, the core again by [K3]'s  native64.sh <tag> stage2   ~12 min
+               stage1; = the wasm core (bytes, C)?
+               exports = official's?                     ── judgment: a new allowlist entry
+ [K6] mathlib  Mathlib@vX.Y.Z with [K5]'s stage2 (only)  mathlib-tree.sh            hours
  [K7] release  stage + record + verify lean-vX.Y.Z-<k7>  import-release.sh release  ~20 min (RELEASE.md)
                        ▼
  [Q]  QED64        adopt-release.sh: fetch → umbrella → both bakes → promote (isolated tree) → test pyramid
@@ -95,9 +99,10 @@ changed only a native 32-bit build.
    directory upstream renamed, or a conflict's side file was committed). Run
    it as soon as the merge is committed, before the first build: an entry in
    what the build reads (`SRC_PATHS` in `import-release.sh`) fixed after a
-   build costs a rebuild and a re-gate (`run` stops there after the merge,
-   clean or not). Run it again before `accept`, when every remaining entry
-   needs a reason, in the merge message or a fix commit. On v4.36.0's merge
+   build costs a rebuild (since 0050 of the whole core: point 3) and a re-gate
+   (`run` stops there after the merge, clean or not). Run it again before
+   `accept`, when every remaining entry needs a reason, in the merge message
+   or a fix commit. On v4.36.0's merge
    commit (84d5308b24) it lists the two CI workflows (`CONFLICT`, resolved in
    the merge) and `src/CMakeLists.txt` (`DEVIATES`: the pins, fixed in
    eb79d44655); at the import branch's tip `src/Lean/Shell.lean` (`DEVIATES`:
@@ -105,6 +110,11 @@ changed only a native 32-bit build.
    merge it also lists the three LeanExport files (`NOT-TAG`).
 3. **Build breaks / gate failures** — fix on the import branch as ordinary
    commits on top of the merge. Never amend the merge once anyone has seen it.
+   Since 0050 a fix under `src` or `stage0` changes native stage1, the core's
+   compiler: `build` rebuilds it, and `build.sh` then refuses the build dir's
+   core, which Lake would replay (`PREV-STAGE`; its message is in the build
+   log). Remove `<build dir>/build/stage1/lib` and `<build dir>/build/stage1/.lake`
+   before running `build` again: the core is compiled whole (~15–20 min more).
 4. **Exports** — what the IR interpreter resolves by name (every boxed wrapper,
    all-object function without one, `@[export]` function, module initializer
    and constant cell; `gen-exports.py` says why each is there) is not exported
@@ -151,14 +161,16 @@ wasm64-build/import-release.sh watch            # 0 up to date · 10 ready · 11
 wasm64-build/import-release.sh import v4.34.0   # exit 20 on conflicts: resolve them, then commit the merge
 wasm64-build/import-release.sh drift v4.34.0    # review each file both sides changed
 wasm64-build/import-release.sh delta v4.34.0    # before the first build: each listed path needs a reason or a fix
-wasm64-build/import-release.sh build v4.34.0    # ~15–30 min cold
+wasm64-build/import-release.sh build v4.34.0    # native64.sh v4.34.0 stage1, then build.sh (~35–50 min cold)
 wasm64-build/import-release.sh gate v4.34.0     # ~35–45 min
 wasm64-build/import-release.sh run v4.34.0      # or in two goes: import, then stop before the build (exit 20 on
                                                 #   conflicts; 21 after a clean merge, with drift's and delta's
                                                 #   lists). Merge committed, lists accounted for: run again,
                                                 #   delta (prints) → build → gate; stops on a build break or a
                                                 #   gate failure
-wasm64-build/native64.sh v4.34.0                # after build: the compiler that writes every shipped olean
+python3 wasm64-build/core-exports.py official v4.34.0  # once per import, before stage2: the official toolchain (elan's,
+                                                #   run by path), then review core-exports/allow.txt; commit the TSV
+wasm64-build/native64.sh v4.34.0 stage2         # after build: the compiler that writes every shipped olean
 wasm64-build/mathlib-tree.sh v4.34.0            # Mathlib@v4.34.0 → <build dir>/mathlib/{essential,extra}-tree
 wasm64-build/import-release.sh delta v4.34.0    # again before accept: every remaining entry needs its reason
 wasm64-build/import-release.sh accept v4.34.0   # LOCAL fast-forward of qed64-wasm64; prints the push command
@@ -231,9 +243,35 @@ checkout: pass `QED64_BUILD_DIR` for a build of another recipe. Docker's VM
 needs ≥ 10 GB for the final `wasm-metadce` link and must not be shared with
 another build (silent rc-137 OOM kills).
 
-`native64.sh` refuses to continue unless the native build's core library is
-the wasm64 build's core library (every `.olean*`/`.ir*` compared) — that
-equality is what makes natively compiled Mathlib loadable in the browser.
+**The core is a stage2 core (PATCHES 0050), as upstream ships since v4.36.0**
+(lean4 #15637). The build order inverts, and `native64.sh` runs in two passes:
+`native64.sh <tag> stage1` builds stage0 and stage1 natively FIRST (configured by
+`docker-wasm64/configure-native64.sh`, inside `SRC_PATHS` as it configures the
+core's compiler), from a clean `native-src`; `build.sh`
+then compiles the wasm build's core library, and generates its C, with that
+stage1 (`configure-qed64.sh`: `STAGE1_PREV_STAGE=/lean-native/stage1`; no stage0
+is built in the wasm build), and refuses a native stage1 whose commit's
+`SRC_PATHS` are not its own, or a build dir whose core another compiler wrote
+(`PREV-STAGE`); `native64.sh <tag> stage2` then compiles the same core with the
+same stage1 (configured explicitly with the identity options, which `make
+stage2` would drop; a `native/stage2` another stage1 built is removed first,
+`STAGE2-PREV`). The stage2 pass refuses to continue unless its core
+is the wasm64 build's byte for byte (every `.olean*`/`.ir*`, headers included,
+and every generated `.c`), every core file's header names Lean X.Y.Z (stage0's
+`-pre` identity means stage0 wrote it), and the exported names of every core
+module equal the official toolchain's but for `core-exports/allow.txt` (the
+fork-patched modules). The reference, `core-exports/official-<tag>.tsv`, is
+generated once per import from the official toolchain, called by path
+(`core-exports.py official <tag>`), and committed. That equality is what makes
+natively compiled Mathlib loadable in the browser: Mathlib is compiled by
+stage2, the only native compiler `mathlib-tree.sh` mounts (`native/stage1` only
+compiles the core: its own core is stage0's), with Lake keyed to it by
+`LEAN_GITHASH` (every compiler of the line has the githash "", and core oleans
+never enter a module trace); every tree of its selection must hold the core's
+own bytes and oleans newer than the stage2 stamp; and `stage-release.sh`
+refuses packs or a native64 whose core files are not the runtime build's
+(`core-pairing.py release`, strict): never stage2 oleans beside a
+stage0-compiled lean.wasm, or the reverse.
 
 ## QED64 (`wasm64-lean-fable/qed64`) — see its docs/REBUILD.md §3 and §3b
 
@@ -276,12 +314,14 @@ compile the games with its `native64`, bake with QED64's bake and bundle.
 ## A kernel-only fix after an import
 
 A fix that touches the runtime but not what the packs contain (v4.34.0:
-patch 0034) is built in its own dir (`QED64_BUILD_DIR=<K'> wasm64-build/build.sh`
-from a clean, committed tree — it then records `BUILT-COMMIT`; warm ccache. Since
-v4.35 the stage1 stdlib build rebuilds a module's dependents only when its exported
-interface changes: 0042's `Environment.lean` change, private bodies only, rebuilt 126
-of 5,116 steps in 5 min; a changed exported signature still re-elaborates its
-dependents, up to ~1 h), gated
+patch 0034) is built in its own dir (`QED64_BUILD_DIR=<K'> wasm64-build/native64.sh
+<tag> stage1`, then `QED64_BUILD_DIR=<K'> wasm64-build/build.sh`, from a clean,
+committed tree — it then records `BUILT-COMMIT`; warm ccaches, `ccache` and
+`ccache-native` seeded from copies. Since 0050 `<K'>`'s core is compiled by its own
+native stage1, and `build.sh` refuses a build dir whose core another native stage1
+wrote, so the core is compiled whole, ~15–20 min; before, the stdlib build reused
+the import's and, since v4.35, rebuilt a module's dependents only when its exported
+interface changed: 0042's `Environment.lean` change rebuilt 126 of 5,116 steps), gated
 (`import-release.sh gate-dir <K'>`, which writes `GATE-PASSED`; the gate also
 checks fixed stock-parity facts since R10 (its exact and snapshot cells and, from optional
 inputs, its Mathlib-header, resident FileWorker and covered cells) and
@@ -296,16 +336,27 @@ pack's raw digest is in the release's `packs`) with `--umbrella` (oleans and
 umbrella are reused), rebake, pyramid, promote (~500 MB upload: runtime chunks
 + two snapshots). lean4game re-pairs its game snapshots the same way.
 
-A change since the import to the stdlib's sources (`src/Init`,
-`src/Std`, `src/Lean`, `src/lake`; `stage0`, the compiler that compiles them)
-makes the kept packs' oleans of those modules lag the compiled code until the
-next full import: say in a `--note` why that is harmless (the runtime runs its
-own compiled code for them), as `lean-v4.34.0-41ec565` and
-`lean-v4.34.0-e1a79c1` do. A change to the olean format's C++ (`lean.h`,
-`object.h`, `compact.{h,cpp}`, `module.cpp`) needs a full import: the kept
-packs would no longer pair with the runtime. (Staging by reference refused the
-first without `--stdlib-drift <note>` and the second always, as it did a Docker
-recipe change and a kernel that does not descend from the base's: RELEASE.md.)
+Since 0050 staging compares the core's bytes (`core-pairing.py release`,
+strict): every core file of the kept packs, and native64's core and generated C,
+must be `<K'>`'s own. On an import built since 0050, a fix confined to the
+runtime's C++ normally leaves them equal; the check says. An import built before
+0050 (`e4ef493` and older) holds a core stage0 compiled, so every core file of its
+packs differs from `<K'>`'s: there any kernel-only fix takes the way below. A
+change under `src/Init`, `src/Std`, `src/Lean` or `src/lake` (or to `stage0`)
+changes native stage1, the core's compiler, and the core's bytes with it: the
+check refuses the kept packs, so the fix needs native64
+stage1 and stage2 and a Mathlib rebuild in `<K'>` (`QED64_BUILD_DIR=<K'>` for
+`native64.sh <tag> stage2` and `mathlib-tree.sh <tag>` too), then a release by value
+from `<K'>` alone (`QED64_BUILD_DIR=<K'> import-release.sh release vX.Y.Z`, no
+`--runtime`, no `--packs-from`), which the apps adopt as a packs change: an import's
+cost. (Before 0050 stage0 compiled the core, and such a change only made the kept
+packs' oleans of those modules lag the compiled code until the next full import,
+said in a `--note`, as `lean-v4.34.0-41ec565` and `lean-v4.34.0-e1a79c1` do.) A
+change to the olean format's C++ (`lean.h`, `object.h`, `compact.{h,cpp}`,
+`module.cpp`) needs a full import: the kept packs would no longer pair with the
+runtime. (Staging by reference refused the first without `--stdlib-drift <note>`
+and the second always, as it did a Docker recipe change and a kernel that does not
+descend from the base's: RELEASE.md.)
 
 ## Ship gate (repository owner)
 

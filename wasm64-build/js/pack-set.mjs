@@ -12,8 +12,9 @@
 // runtime's own build dir when only runtime-built packs are cut (--only
 // lean-lib: a runtime release by reference). A pack's `build` says which
 // of the two its source is in; `compiler` says whose compiler wrote its oleans:
-// "wasm" = that build's wasm64 stage1 (its BUILT-COMMIT), "native64" = the
-// import's native compiler (NATIVE-COMMIT).
+// "wasm" = that build's lib/lean (its BUILT-COMMIT), written since PATCHES 0050
+// by native64's stage1 of those sources and by stage0 before; "native64" = the
+// import's native compiler (NATIVE-COMMIT: native/stage2 since 0050).
 //
 // Each pack is packed by pack.mjs (in a child process, the same CLI a user
 // runs) into <out>: <id>.manifest.json + its gzip transport parts; the raw

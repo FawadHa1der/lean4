@@ -20,6 +20,7 @@ the container made (the native-symbol table, `lib/temp`): Docker Desktop and
 rootless Docker map it to the host user; under rootful Docker on Linux it is
 root's, and `build.sh` stops before writing, saying so.
 
+    wasm64-build/native64.sh <tag> stage1              # first, with the same QED64_BUILD_DIR: the core's compiler
     wasm64-build/build.sh                              # full build (QED64_BUILD_DIR, default a sibling dir)
     wasm64-build/import-release.sh gate-dir <build dir> # the release gate; writes GATE-PASSED
 
@@ -41,10 +42,13 @@ lean4-wasm64 run …` for every name it did not find natively.
 the repository on 2026-11-01 (its last version is in git at `66e4f0c431`).
 
 Outputs: `build/stage1/bin/lean.{js,wasm}` (the browser runtime) and its
-`lib/lean`. `native64.sh` builds the same commit as a native linux compiler
-(`native/stage1`) — the compiler that writes every Mathlib olean the runtime
-loads; `mathlib-tree.sh` builds Mathlib with it. An upstream release goes
-through all of it: `RELEASE-PIPELINE.md`.
+`lib/lean`. `native64.sh` builds the same sources as a native linux compiler,
+in two passes (PATCHES 0050): `stage1` before `build.sh` (the compiler of the
+runtime's core library, a stage2 core as upstream ships), `stage2` after it
+(`native/stage2`, whose core must be the runtime's byte for byte) — the
+compiler that writes every Mathlib olean the runtime loads; `mathlib-tree.sh`
+builds Mathlib with it. An upstream release goes through all of it:
+`RELEASE-PIPELINE.md`.
 
 ## Releases
 

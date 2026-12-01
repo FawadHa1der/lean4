@@ -6,19 +6,28 @@
 #  * CHECK_OLEAN_VERSION=OFF — this build embeds its real githash while the
 #    certified profile packs carry the original producer's; the patch series
 #    changes no serialization, and artifact trust lives in the SHA-256
-#    manifest layer, so the strict-equality githash gate must stay off.
+#    manifest layer, so the strict-equality githash gate must stay off;
+#  * STAGE1_PREV_STAGE=/lean-native/stage1 (PATCHES 0050) — the core library
+#    (Init, Std, Lean, Lake) is compiled, and its C generated, by native64's
+#    stage1 of the same sources (wasm64-build/native64.sh <tag> stage1; build.sh
+#    mounts it read-only at /lean-native), not by stage0: a stage2 core, which
+#    upstream ships since v4.36.0 (lean4 6216cc198b, #15637). No stage0 is built
+#    here. STAGE0_CMAKE_EXECUTABLE_SUFFIX stays: the top-level CMakeLists passes
+#    it to stage1 as PREV_STAGE_CMAKE_EXECUTABLE_SUFFIX, and Emscripten's own
+#    suffix (.js) would name /lean-native/stage1/bin/lean.js.
 set -eu
+[ -x /lean-native/stage1/bin/lean ] || {
+  echo "configure-qed64: /lean-native/stage1/bin/lean is missing: mount native64's stage1 there (wasm64-build/build.sh does)" >&2
+  exit 1
+}
 cmake /lean4 --preset release -B /build \
   -DCMAKE_C_COMPILER_WORKS=1 \
   -DCMAKE_TOOLCHAIN_FILE=/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake \
   -DCMAKE_C_FLAGS=-m64 \
   -DCMAKE_CXX_FLAGS=-m64 \
   -DCMAKE_AR=/emsdk/upstream/emscripten/emar \
-  -DSTAGE0_CMAKE_C_COMPILER=/usr/bin/gcc \
-  -DSTAGE0_CMAKE_CXX_COMPILER=/usr/bin/g++ \
+  -DSTAGE1_PREV_STAGE=/lean-native/stage1 \
   -DSTAGE0_CMAKE_EXECUTABLE_SUFFIX= \
-  -DSTAGE0_USE_GMP=OFF \
-  -DSTAGE0_MMAP=OFF \
   -DUSE_GMP=OFF \
   -DMMAP=OFF \
   -DUSE_MIMALLOC=OFF \

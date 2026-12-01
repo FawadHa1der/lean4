@@ -445,8 +445,8 @@ test("the gate boots its children on this Node with --stack-size=8192, whatever 
   assert.equal(r.status, 1, r.stdout + r.stderr); // a fake runtime fails the checks, but every child ran
   const children = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   // 11 one-shot runs (3 of them deep-recursion probes, 1 the 0044 code probe, 1 the 0049 heap-ceiling run with its
-  // --import preload) + the persistent probe + the 0037 async-cases and 0042 module-cases persistent probes + block 7's
-  // bake (its snapshot cell needs the init.snap a fake runtime never writes)
+  // --import preload) + the persistent probe + the 0037 async-cases and 0042 module-cases persistent probes (0050's
+  // case rides on the latter) + block 7's bake (its snapshot cell needs the init.snap a fake runtime never writes)
   assert.equal(children.length, 15);
   for (const c of children) {
     assert.equal(c.execPath, process.execPath);

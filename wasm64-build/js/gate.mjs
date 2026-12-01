@@ -11,7 +11,8 @@
 //     lean_wasm_compile (0037: every message of an Elab.async declaration reported once)
 //  5. THE PARSE GATE     — garbage input must produce >=1 error diagnostic
 //  6. module files on a shared environment through lean_wasm_compile (0042: the public constant
-//     map setIsModule builds), and imported docstrings/ranges (the `.server` import level)
+//     map setIsModule builds), and imported docstrings/ranges (the `.server` import level); on the
+//     same run, a module file's `unfold` of a core definition (0050: the core exports what stock's does)
 //  7. R10, stock parity (kernel review §5 #3): environment facts against FIXED native stock v4.35.0
 //     values with an explicit allowlist, in the exact cell (block 6's run) and the snapshot cell (an
 //     init.snap this gate bakes itself and loads as the browser does); with the optional inputs below,
@@ -632,11 +633,13 @@ const MOD_CASES = ["module-private-import", "module-meta", "module-file", "modul
 // served a cache entry another file's import created (#[Init] by module-no-import, #[Init, Lean] by
 // module-private-import)
 const PARITY_EXACT = ["parity-legacy-init", "parity-module-init", "parity-legacy-lean", "parity-module-lean", "parity-module-private-lean"];
+// 0050's fact rides on it too: a cache entry of its own (#[Init, Init.Data.OfScientific]), compiled last
+const UNFOLD_CORE = ["module-unfold-core"];
 const modDir = mkTemp("lean4-wasm64-gate-0042-");
 let modRun;
 try {
   fs.writeFileSync(path.join(modDir, "legacy-after-module.lean"), legacySrc);
-  const files = [...MOD_CASES, ...PARITY_EXACT].map((n) => path.join(n === "legacy-after-module" ? modDir : probes, `${n}.lean`));
+  const files = [...MOD_CASES, ...PARITY_EXACT, ...UNFOLD_CORE].map((n) => path.join(n === "legacy-after-module" ? modDir : probes, `${n}.lean`));
   modRun = await runChild([STACK, path.join(root, "persistent-probe.mjs"), "--artifact", artifact,
     "--cases", files.join(","), "--passes", "2"], 900_000, TRACE_LEAN);
   noteMisses("0042 cases", modRun.stderr);
@@ -647,7 +650,7 @@ const modCases = [...modRun.stdout.matchAll(/^CASE (\{.*\})$/gm)].flatMap((m) =>
 const modCase = (name, pass = 1) => modCases.find((c) => c.name === name && c.pass === pass);
 const errorsOf = (c) => (c ? c.diags.filter((d) => d.severity === "error") : []);
 const textOf = (c) => (c ? c.diags.map((d) => String(d.data)).join("\n") : "");
-const modCount = (MOD_CASES.length + PARITY_EXACT.length) * 2 + 2;
+const modCount = (MOD_CASES.length + PARITY_EXACT.length + UNFOLD_CORE.length) * 2 + 2;
 gate(modRun.status === 0 && /^CASES DONE$/m.test(modRun.stdout) && modCases.length === modCount,
   "[0042] module cases: every lean_wasm_compile returned", `${modCases.length}/${modCount} compiles${modRun.timedOut ? ", killed by the timeout" : ""}`);
 const modClean = ["module-private-import", "module-meta", "module-file", "module-no-import"]
@@ -673,6 +676,19 @@ if (fs.existsSync(path.join(artifact, "lib/lean/Init/Prelude.olean.server"))) {
   console.log(`note  [0042] the artifact's tree has no .olean.server facets: imported docs not judged (${docsVerdict})`);
 }
 console.log(`note  [0042] legacy \`decide\` on Nat.toDigits (stock passes at .private; a known deviation): ${errorsOf(modCase("legacy-docs")).length ? "fails" : "passes"}`);
+
+// THE STAGE2 CORE (patch 0050). A `module` file sees only a core module's EXPORTED part. A core compiled
+// by stage0 (v4.36.0's a58a3fea0e has #15559 without its revert #15655) kept realized constants private
+// in 454 of 2,584 core modules, `pack`'s equations (Init.Data.Float.Model.Unpacked.Pack.Lemmas) among
+// them, so `unfold pack` left the `match` unreduced. Stock, and a core compiled by native64's stage1
+// (configure-qed64.sh), reduce it: trace_state's goal opens `(have actualMantissaBits`. Both passes of
+// probes/module-unfold-core.lean on the run above. Negative control: natively, the stage0-compiled core
+// e4ef493 ships leaves the match (work/stage2-core-2026-11-30).
+const unfolded = (c) => !!c && c.tag === 0 && c.scalar === 0 && errorsOf(c).length === 0 && textOf(c).includes("⊢ (have actualMantissaBits");
+const goalOf = (c) => (c ? (textOf(c).split("\n").find((l) => l.includes("⊢")) ?? `no goal, ${shown(c)}`).trim().slice(0, 64) : "no result");
+gate([1, 2].every((p) => unfolded(modCase(UNFOLD_CORE[0], p))),
+  "[0050] a `module` file's `unfold` of a core definition reduces its `match`, as stock does (the core exports its realized equations: a stage2 core)",
+  [1, 2].map((p) => `#${p} ${goalOf(modCase(UNFOLD_CORE[0], p))}`).join("; "));
 
 // R10: STOCK PARITY, AND THE PATHS EVERY BROWSER APP RUNS (kernel review §5 #3; QED64 review R10).
 // HARDENING #51 and #80 shipped because no check asked a SHARED environment (wasmCompile's cache, a
