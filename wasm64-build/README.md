@@ -53,7 +53,7 @@ builds Mathlib with it. An upstream release goes through all of it:
 ## Releases
 
 Gated builds are published as versioned, checksummed releases
-(`lean-v4.36.0-e4ef493`): runtime, library packs, the native compiler, module
+(`lean-v4.36.0-8143729`): runtime, library packs, the native compiler, module
 lists and the `lean4-wasm64` tools, as a GitHub Release and an R2 prefix.
 Apps pin a release instead of a build directory. `RELEASE.md` is the process;
 `js/formats/` the specification; `EMBED-RUNTIME.md` the runtime's embedding

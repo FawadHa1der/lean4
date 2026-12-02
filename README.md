@@ -6,7 +6,7 @@ language server, built for WebAssembly Memory64. With it, Lean 4 and Mathlib
 run **inside a browser tab**, with no server checking the proofs, and from the
 command line under **Node**.
 
-- **Current release:** [`lean-v4.36.0-e4ef493`](https://github.com/FawadHa1der/lean4/releases/tag/lean-v4.36.0-e4ef493)
+- **Current release:** [`lean-v4.36.0-8143729`](https://github.com/FawadHa1der/lean4/releases/tag/lean-v4.36.0-8143729)
   (Lean 4.36.0, Mathlib v4.36.0).
 - This is an independent fork, not a project of the Lean FRO or of
   `leanprover`. Please do not report problems with the wasm64 toolchain to
@@ -63,8 +63,8 @@ What your browser and computer need:
 | Term | Meaning |
 |---|---|
 | **runtime** | `lean.js` + `lean.wasm` (about 110 MB): Lean's compiler, elaborator and language server as one Memory64 binary. It is the `lean` program only; there is no `lake`. |
-| **build id** | `wasm64-` plus the first 16 hex digits of the SHA-256 of `lean.wasm`, e.g. `wasm64-24f92aa50d027c97`. It names one exact runtime. |
-| **pack** | Compiled `.olean` files for the runtime, shipped as a manifest plus gzip parts. A release has four (see [Releases](#releases)). |
+| **build id** | `wasm64-` plus the first 16 hex digits of the SHA-256 of `lean.wasm`, e.g. `wasm64-72345f402955b510`. It names one exact runtime. |
+| **pack** | Compiled `.olean` files for the runtime, shipped as a manifest plus gzip parts. A release has five (see [Releases](#releases)). |
 | **snapshot** (`.snapz`) | A memory image of a Lean environment after its imports, so a browser starts in seconds instead of importing thousands of modules. It works **only with the runtime that baked it** (same build id). Releases contain none: QED64 publishes its own, and other sites reuse QED64's or bake theirs. |
 | **native64** | A native Linux (arm64) build of the same Lean commit. It writes the `.olean` files the runtime can read. |
 | **tools** | The `lean4-wasm64` npm package: fetch and verify a release, run Lean under Node, unpack packs. Node 24 or newer, no dependencies. It is attached to each release and is not on the npm registry. |
@@ -78,11 +78,12 @@ and that apps should use is published as a
 repository. A release id is
 `lean-<upstream Lean tag>-<first 7 hex digits of the kernel commit>`, with
 `-rN` added for a re-cut (for example `lean-v4.34.0-e1a79c1-r3`). Use the
-latest. For Lean 4.35.0, the newest is `lean-v4.35.0-0bf1fb2`, and for Lean
-4.34.0, `lean-v4.34.0-53cb11e`.
+latest. For Lean 4.36.0, `lean-v4.36.0-8143729` supersedes
+`lean-v4.36.0-e4ef493`; for Lean 4.35.0, the newest is `lean-v4.35.0-0bf1fb2`,
+and for Lean 4.34.0, `lean-v4.34.0-53cb11e`.
 
 ```
-lean-v4.36.0-e4ef493   sha256:27dea82eb6d233baf5c762e9e5dfe7c2094f8eda583f7b709b44956a17e17155
+lean-v4.36.0-8143729   sha256:e7ac96b23522634aaf7018f4e820175bd37ea8db1da054aeaccf7b8aed2c33b2
 ```
 
 The second value is the release's **digest**, which is also in its release
@@ -91,24 +92,45 @@ checked against the release record, and a file that does not match is refused.
 The pin makes sure that the record itself is the published one: without it,
 the tools accept any record that is consistent with itself.
 
-What `lean-v4.36.0-e4ef493` contains (2.93 GB in all; sizes are downloads):
+What `lean-v4.36.0-8143729` contains (4.09 GB in all; sizes are downloads):
 
 | Part | Download | What it is for |
 |---|---|---|
 | runtime | 110 MB | everything: browser and Node |
-| `lean-lib` pack | 600 MB | Node: Init, Std, Lean and Lake (2,591 modules, 2.2 GB unpacked) |
-| `lean-core` pack | 121 MB | Init only (668 modules); combined with `mathlib-essential` |
+| `lean-lib` pack | 598 MB | Node: Init, Std, Lean and Lake (2,591 modules, 2.2 GB unpacked) |
+| `lean-core` pack | 120 MB | Init only (668 modules); combined with the Mathlib packs |
 | `mathlib-essential` pack | 1.06 GB | 4,526 modules: 2,462 from Mathlib v4.36.0, plus Std, Lean and Mathlib's other dependencies (3.7 GB unpacked) |
 | `mathlib-game-extra` pack | 202 MB | 746 more modules (740 from Mathlib) that the games need, including `Mathlib.Tactic` |
-| `native64.tar.gz` | 844 MB | only for compiling your own library (Linux arm64) |
-| `lean4-wasm64-4.36.0-e4ef493.tgz` | 143 KB | the tools |
+| `mathlib-rest` pack | 1.16 GB | 5,605 more modules (5,511 from Mathlib, 94 from Batteries): the rest of Mathlib, including the `Mathlib` umbrella module (3.6 GB unpacked) |
+| `native64.tar.gz` | 843 MB | only for compiling your own library (Linux arm64) |
+| `lean4-wasm64-4.36.0-8143729.tgz` | 152 KB | the tools |
 | `release.json`, `SHA256SUMS`, module lists | small | the record, every file's digest, the packs' module lists |
 
-**Mathlib is a subset.** The packs hold the 4,526 modules in
-[`essential-modules.txt`](https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/essential-modules.txt)
+**Mathlib: a curated subset, or all of it.** `mathlib-essential` and
+`mathlib-game-extra` hold a curated subset: the 4,526 modules in
+[`essential-modules.txt`](https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/essential-modules.txt)
 plus the 746 in
-[`extra-modules.txt`](https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/extra-modules.txt),
-not all of Mathlib. There is no `Mathlib` umbrella module in them.
+[`extra-modules.txt`](https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/extra-modules.txt),
+with no `Mathlib` umbrella module. `mathlib-rest` adds the other 5,605, in
+[`rest-modules.txt`](https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/rest-modules.txt),
+the umbrella among them. So `lean-core` and the three Mathlib packs together
+hold all of Mathlib: 11,545 modules, all 11,125 that `import Mathlib` loads
+among them.
+
+**Never mix two releases.** `lean-v4.36.0-8143729` and `lean-v4.36.0-e4ef493`
+are both Lean 4.36.0 with Mathlib v4.36.0, but this release's core library
+(Init, Std, Lean, Lake) is a stage2 core, compiled as upstream's is
+([PATCHES 0050](wasm64-build/PATCHES.md)). It now exports the same names as the
+official toolchain's, except in 6 of the 12 modules the fork patches, so a
+`module` file sees stock's exported names, and all of Mathlib builds. Every
+core `.olean` changed, and so did the C the runtime runs, so a runtime pairs
+only with its own release's packs, snapshots and `native64`, and the reverse:
+pair by release, never by Lean version. When you move from
+`lean-v4.36.0-e4ef493`, rebake every snapshot, and recompile your own `.olean`
+files from clean, deleting the old outputs first: the runtime accepts an old
+`.olean`, `compile-pkg.py` ([below](#compile-your-own-lean-library-for-it))
+skips one newer than its source, and Lake replays a workspace built with the
+old `native64` (its githash is empty in both releases).
 
 **Install each release's own tools.** Older tools refuse a release record that
 has fields they do not know, rather than misread it. When you move to a new
@@ -119,14 +141,15 @@ release, install its tools first.
 This checks Lean files on the command line, with the wasm64 runtime running in
 Node. You need **Node 24 or newer**. You do not need elan or a native Lean.
 Plan for about **6 GB of free RAM** while unpacking (8 GB for Mathlib), and
-about 3 GB of disk (about 5 GB with Mathlib).
+about 3 GB of disk (about 5 GB with Mathlib's curated packs, about 8 GB with
+all of Mathlib).
 
 ### 1. Install the tools
 
 ```bash
 mkdir lean-wasm && cd lean-wasm && npm init -y
-npm install https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/lean4-wasm64-4.36.0-e4ef493.tgz
-npx lean4-wasm64 --version     # 4.36.0-e4ef493
+npm install https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/lean4-wasm64-4.36.0-8143729.tgz
+npx lean4-wasm64 --version     # 4.36.0-8143729
 ```
 
 Run every later `npx lean4-wasm64` command in this directory, so that `npx`
@@ -136,9 +159,9 @@ finds the installed package. The name is not reserved on the npm registry.
 
 ```bash
 npx lean4-wasm64 fetch \
-  --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/ \
-  --id lean-v4.36.0-e4ef493 \
-  --digest sha256:27dea82eb6d233baf5c762e9e5dfe7c2094f8eda583f7b709b44956a17e17155 \
+  --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/ \
+  --id lean-v4.36.0-8143729 \
+  --digest sha256:e7ac96b23522634aaf7018f4e820175bd37ea8db1da054aeaccf7b8aed2c33b2 \
   --out toolchain --only runtime,lean-lib
 npx lean4-wasm64 unpack --manifest toolchain/profiles/lean-lib.manifest.json --out toolchain/lib/lean
 ```
@@ -176,9 +199,9 @@ one directory, and pass that directory with `--lib`:
 
 ```bash
 npx lean4-wasm64 fetch \
-  --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/ \
-  --id lean-v4.36.0-e4ef493 \
-  --digest sha256:27dea82eb6d233baf5c762e9e5dfe7c2094f8eda583f7b709b44956a17e17155 \
+  --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/ \
+  --id lean-v4.36.0-8143729 \
+  --digest sha256:e7ac96b23522634aaf7018f4e820175bd37ea8db1da054aeaccf7b8aed2c33b2 \
   --out toolchain --only lean-core,mathlib-essential
 npx lean4-wasm64 unpack --slim --manifest toolchain/profiles/lean-core.manifest.json --out mathlib-lib
 npx lean4-wasm64 unpack --slim --manifest toolchain/profiles/mathlib-essential.manifest.json --out mathlib-lib
@@ -200,18 +223,26 @@ npx lean4-wasm64 run --artifact toolchain --lib mathlib-lib --work . -- /work/m.
   everything from Init to Mathlib. Without `--lib`, a Mathlib import fails with
   `unknown module prefix 'Mathlib'`. If you only use Mathlib, step 2 can fetch
   `--only runtime` and skip `lean-lib`.
-- **Import specific modules.** `import Mathlib` fails, because the packs have
-  no umbrella module (see [Releases](#releases)). `import Mathlib.Tactic`
-  fails too: it is in `mathlib-game-extra`. Either fetch that pack as well
-  (`--only mathlib-game-extra`, 202 MB) and unpack it with `--slim` into
-  `mathlib-lib`, or import the tactics you use, such as `Mathlib.Tactic.Ring`.
-  For the reals, import `Mathlib.Basic.Real.Basic`: in Mathlib v4.36.0,
-  `Mathlib.Data.Real.Basic` is deprecated and only warns.
-- `run` does not read the downloaded parts in `toolchain/profiles` (1.8 GB).
-  You can delete them once the unpacks are done; fetch again to re-unpack.
+- **Import specific modules, or add packs.** `import Mathlib` fails on
+  `lean-core` and `mathlib-essential`, because they have no umbrella module
+  (see [Releases](#releases)). `import Mathlib.Tactic` fails too: it is in
+  `mathlib-game-extra`. Either import the tactics you use, such as
+  `Mathlib.Tactic.Ring`, or fetch more packs with the command above and unpack
+  each with `--slim` into `mathlib-lib`: `--only mathlib-game-extra` (202 MB)
+  adds `Mathlib.Tactic`, and `--only mathlib-game-extra,mathlib-rest`
+  (1.37 GB) adds the rest of Mathlib, so that `import Mathlib` works.
+  Unpacking `mathlib-rest` needs about as much free RAM as `mathlib-essential`,
+  and with all four packs the tree is about 3 GB. For the reals, import
+  `Mathlib.Basic.Real.Basic`: in Mathlib v4.36.0, `Mathlib.Data.Real.Basic` is
+  deprecated and only warns.
+- `run` does not read the downloaded parts in `toolchain/profiles` (1.8 GB, or
+  3.1 GB with all of Mathlib). You can delete them once the unpacks are done;
+  fetch again to re-unpack.
 
 On an Apple M4 Max, a file importing `Mathlib.Data.Nat.Basic` took about
-2.5 s, and running files used 1.3 to 2.4 GB of memory.
+2.5 s, and running files used 1.3 to 2.4 GB of memory. `import Mathlib` took
+about 12 s and 4.4 GB of memory, measured with the tools' `probe` command
+rather than `run`.
 
 ## Use it in your own web page
 
@@ -266,9 +297,9 @@ such as `mod_cases` and `mono`.
 
    ```bash
    npx lean4-wasm64 fetch \
-     --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-e4ef493/ \
-     --id lean-v4.36.0-e4ef493 \
-     --digest sha256:27dea82eb6d233baf5c762e9e5dfe7c2094f8eda583f7b709b44956a17e17155 \
+     --from https://github.com/FawadHa1der/lean4/releases/download/lean-v4.36.0-8143729/ \
+     --id lean-v4.36.0-8143729 \
+     --digest sha256:e7ac96b23522634aaf7018f4e820175bd37ea8db1da054aeaccf7b8aed2c33b2 \
      --out site --only runtime-chunks
    ```
 
@@ -286,7 +317,13 @@ such as `mod_cases` and `mono`.
 3. **Add snapshots.** Bake them with QED64's
    `pipeline/snapshot/bake-snapshot.mjs` (flags and outputs: QED64's
    [`docs/CLI-CONTRACT.md`](https://github.com/FawadHa1der/QED64/blob/main/docs/CLI-CONTRACT.md#bake-snapshot)),
-   and serve them under `/snapshots/`.
+   and serve them under `/snapshots/`. A snapshot of all of Mathlib is about
+   2.16 GB uncompressed (its `.snapz` about 0.66 GB), and under Node a single
+   NODEFS read or write of 2 GiB or more is silently wrong
+   ([EMBED-RUNTIME.md §3.3](wasm64-build/EMBED-RUNTIME.md#33-filesystem)):
+   bake or load one only with a Node host that splits every NODEFS transfer
+   into calls of at most 1 GiB, as §3.3 describes (QED64's runner does from
+   its HARDENING #96 on), never with `lean4-wasm64 run`.
 4. **Start the runtime in a Worker.** This repository ships no browser code.
    Reuse QED64's workers, or write your own against
    [`EMBED-RUNTIME.md`](wasm64-build/EMBED-RUNTIME.md), the runtime's
@@ -446,7 +483,7 @@ git rev-list --left-right --count v4.36.0...qed64-wasm64    # 0  <commits ahead>
 | Document | What it covers |
 |---|---|
 | [`wasm64-build/README.md`](wasm64-build/README.md) | the build, the gate, the outputs |
-| [`wasm64-build/js/README.md`](wasm64-build/js/README.md) | the `lean4-wasm64` tools as of this commit, the same as in the published 4.36.0-e4ef493 package. `npx lean4-wasm64 <command> --help` is exact for the version you installed. |
+| [`wasm64-build/js/README.md`](wasm64-build/js/README.md) | the `lean4-wasm64` tools as of this commit, the same as in the published 4.36.0-8143729 package. `npx lean4-wasm64 <command> --help` is exact for the version you installed. |
 | [`wasm64-build/EMBED-RUNTIME.md`](wasm64-build/EMBED-RUNTIME.md) | how a page or Worker embeds the runtime |
 | [`wasm64-build/js/formats/HOSTING.md`](wasm64-build/js/formats/HOSTING.md) | serving release files to a browser |
 | [`wasm64-build/js/formats/README.md`](wasm64-build/js/formats/README.md) | the formats: release records, build ids, which pack and snapshot fit which runtime |
