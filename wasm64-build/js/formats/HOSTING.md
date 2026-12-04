@@ -100,7 +100,7 @@ showcase); a host that breaks one gets a refusal, not a slow page.
 | GitHub Release asset | < 2 GiB each, ≤ 1000 per release |
 | `wrangler r2 object put` | ~300 MiB per object (use rclone for more) |
 
-`lean.wasm` (~106 MB) exceeds 25 MiB, so it ships as 16 MiB (16,777,216 B)
+`lean.wasm` (~109 MB) exceeds 25 MiB, so it ships as 16 MiB (16,777,216 B)
 parts, and so does every pack's gzip transport; `lean.js` (~120 KB since
 `lean-v4.34.0-53cb11e`, ~49 MB before) is chunked the same way, as one part.
 Snapshots (`.snapz`, up to ~365 MB) are single objects and need an object store

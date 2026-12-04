@@ -39,8 +39,9 @@ runtime, and by `verify-release` / `fetch`.
   All chunks but the last are exactly 16,777,216 bytes.
 - Chunk `url`s are site-absolute (`/runtime/chunks/…`): the runtime is mounted at
   the origin root (HOSTING.md).
-- `leanVersion` is the Lean that reads the oleans this runtime mounts; a pack is
-  paired with the runtime by it (formats/README.md, pairing rules).
+- `leanVersion` is the Lean that reads the oleans this runtime mounts; a pack
+  must name the same one: necessary, not sufficient (formats/README.md, pairing
+  rules).
 - `sourceRevision` is free text naming the kernel commit and anything notable
   about the build. Nothing pairs on it; it is compared only as part of the
   manifest's bytes (`stage-release.sh --match-runtime`).

@@ -47,8 +47,9 @@ workers, `unpack.mjs`, `inspect.mjs`, `verify-release`.
 
 - `digest` = `"sha256:" + sha256(JSON.stringify(content))` — the manifest's own
   identity.
-- `content.lean.version` is the pairing key: it must equal the runtime
-  manifest's `leanVersion`. `gitRevision` is provenance (free text).
+- `content.lean.version` must equal the runtime manifest's `leanVersion`:
+  necessary, not sufficient ([README.md](README.md), pairing rules).
+  `gitRevision` is provenance (free text).
 - `modules[M].imports` are `M`'s direct imports, read from its `.olean`. A pack
   without `Init` omits the implicit `Init` edge (explicit `Init.X` imports
   stay).

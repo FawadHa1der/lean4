@@ -55,6 +55,8 @@ wasm64-build/import-release.sh release v4.34.0                      # the import
 QED64_BUILD_DIR=<K'> wasm64-build/native64.sh <tag> stage1 && QED64_BUILD_DIR=<K'> wasm64-build/build.sh \
   && wasm64-build/import-release.sh gate-dir <K'>
 wasm64-build/import-release.sh release <tag> --runtime <K'> --packs-from <dir of the kept browser packs> --note …
+# v4.36.0 has two import build dirs ("Retention" below): there, run this last command, and only it, with
+# QED64_BUILD_DIR=../wasm64-lean-kernel-build-v4.36.0-8143729, the one that built the packs to keep
 ```
 
 Options: `--packs-from <dir>` copies packs a site already serves (their
@@ -69,8 +71,9 @@ reference, below) is not used for new releases. Relative paths are the caller's.
 D3 (a)): every new release is complete on its own. A kernel-only fix is a
 runtime-only release by value, as `lean-v4.34.0-41ec565` and
 `lean-v4.34.0-e1a79c1` were: `--runtime <K'>`, with the tag's import build dir
-(`QED64_BUILD_DIR`, default `../wasm64-lean-kernel-build-<tag>`) for native64
-and the lists, and `--packs-from` a dir holding only the kept browser packs
+(`QED64_BUILD_DIR`, default `../wasm64-lean-kernel-build-<tag>`; v4.36.0 has two:
+"Retention") for native64 and the lists, and `--packs-from` a dir holding only
+the kept browser packs
 (`lean-core`, `mathlib-essential`, `mathlib-game-extra` and, since 0050,
 `mathlib-rest`: their transport bytes
 copied, not re-packed; since PATCHES 0050 only while `<K'>`'s core is
@@ -177,7 +180,9 @@ is a full import (RELEASE-PIPELINE.md). `--packs-from`, `--match-runtime` and
 `--revision` are by-value options and refused with `--base`.
 
 A re-cut by value (since 2026-11-01 the only kind; every file uploaded again): `--runtime` the
-base's build dir, `--match-runtime <base>/runtime/runtime-manifest.json`,
+base's build dir, `QED64_BUILD_DIR` the import build dir that built its packs (for
+`lean-v4.36.0-8143729` not the default: "Retention"),
+`--match-runtime <base>/runtime/runtime-manifest.json`,
 `--packs-from <base>/profiles`; pre-seed `<id>/native64/native64.tar.gz` and
 `<id>.native64.stamp` from the base when the stamp still matches; pass the
 base's notes again plus one for the re-cut. Then `SHA256SUMS` must differ from
@@ -352,7 +357,11 @@ dirs, and two kinds are kept:
   that tag or a kernel-only fix of it may still be cut: every by-value release of
   the tag, a tools re-cut included, takes native64, the lists and the pack
   commit check from it (consumers also build against its `native/` and
-  `mathlib/` trees);
+  `mathlib/` trees). v4.36.0 has two, because `lean-v4.36.0-8143729` rebuilt the
+  core and Mathlib: the default, `../wasm64-lean-kernel-build-v4.36.0`, built
+  `lean-v4.36.0-e4ef493`, and `../wasm64-lean-kernel-build-v4.36.0-8143729` built
+  `lean-v4.36.0-8143729`. A release that keeps the second's packs needs it as
+  `QED64_BUILD_DIR` (staging refuses packs that another import build dir built);
 - a released runtime's build dir, while an app pins it (a tools re-cut takes it
   as `--runtime`: its gated `lean.wasm`, `GATE-PASSED` and `lib/lean`).
 
@@ -366,12 +375,13 @@ the base's once published.
 
 Never delete a published `lean4-wasm64/<id>/` R2 prefix or GitHub release (a
 by-reference base included) except as the user's own operation, after reading
-the four consumers' tracked release records on each deployed branch and its
-previous commit, plus rollback-target Worker versions and gated candidate pins.
-The records are:
+the four consumers' tracked release records on each deployed branch (the release
+each pins, and the one it pinned before), plus rollback-target Worker versions and
+gated candidate pins. The records are:
 - QED64 `toolchain/lean4-wasm64-release.json`;
 - lean4game `wasm/lean4-wasm64-release.json`;
-- proof sheets `website/site/edge/lean4-wasm64-release.json` and `website/sources.json`;
+- proof sheets `website/site/edge/lean4-wasm64-release.json` and `website/sources.json` (not
+  deployed: read its `website-v*` branches);
 - the showcase's `pins/<QED64 commit>/` (`pin.json`, `QED64.lock.json`). A pin names its
   runtime by `buildId` and `qed64.kernel`, not always by release id, so match each
   release's `runtime.buildId` against every pin.
@@ -385,12 +395,20 @@ One more reader, outside those records: the showcase's own
 from QED64's live origin through `--qed64-origin`; the 2026-10-23 clean-up, a
 reviewed precedent, did not list it. No R2 delete has caused an outage.
 
-The showcase's live site also reads a release prefix in place. Its Worker serves
-`/runtime/*` and `/profiles/*`, except `/profiles/index.json`, straight from
-`qed64-artifacts/lean4-wasm64/lean-v4.35.0-b081e7c/` and keeps no copies. Moving,
-deleting or rewriting any object under that prefix breaks its live boots, and
-QED64's rollback too. QED64 itself has read `lean-v4.35.0-0bf1fb2/` in place since
-2026-11-16. The showcase's pins, as of its P1+P2 (live 2026-11-10):
+The live sites read a release prefix in place and keep no copies: a site's Worker
+serves `/runtime/*` and `/profiles/*`, except `/profiles/index.json`, straight from
+`qed64-artifacts/lean4-wasm64/<id>/`. Moving, deleting or rewriting an object under
+that prefix can break the site's live boots, and under the prefix of the release it
+was on before, its rollback. Which `<id>`, on 2026-12-04:
+- QED64 and lean4game: the release that the deployed commit's record pins (the list
+  above), and for a rollback the one it pinned before that, however many deploys ago.
+  QED64 has been on `lean-v4.36.0-8143729` since 2026-12-04, before that on
+  `lean-v4.36.0-e4ef493`; lean4game on `lean-v4.36.0-e4ef493` since 2026-11-23, before
+  that on `lean-v4.35.0-b081e7c`. The proof sheets' Worker works the same way, but that
+  site is not deployed;
+- the showcase: `lean-v4.35.0-b081e7c`, by its pin O.
+
+The showcase's pins, as of its P1+P2 (live 2026-11-10):
 - pin O (QED64 521cf3f, runtime `wasm64-36d7f415704473d9`): `lean-v4.35.0-b081e7c`,
   read in place since 2026-11-05 (first deployed from showcase b24587d). The live
   Worker version is 7a4bb96e (showcase 6370564); its rollback, 476d6c11, reads the
@@ -405,7 +423,7 @@ reaches the showcase only when it re-pins.
 
 Reclaiming a released runtime's build dir has one cost: a tools-only fix of
 that runtime is then a rebuild, with a new build id that apps re-pair against,
-not a re-cut by value. Reclaiming a tag's import build dir ends every by-value
-release of that tag; the fallback is a full import. The runtime released by reference
-(`lean-v4.34.0-53cb11e`) cannot be re-cut by reference either (the record rules
-refuse an `-r<N>` of a runtime release by reference).
+not a re-cut by value. Once an import build dir is reclaimed, no new by-value
+release can be made from it; the fallback is a full import. The runtime released
+by reference (`lean-v4.34.0-53cb11e`) cannot be re-cut by reference either (the
+record rules refuse an `-r<N>` of a runtime release by reference).

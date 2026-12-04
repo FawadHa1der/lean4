@@ -1642,8 +1642,9 @@ out (computed, not built).
   Emscripten's `_emscripten_proxy_main`, which `callMain` runs to create Lean's main thread, returns
   the EAGAIN to `callMain`, which passes it to `exitJS`: exit status 6, with no panic line. libuv's
   threadpool start (`init_once`) would get EAGAIN and `abort()`, a clean abort, but nothing on wasm
-  reaches it: every `src/runtime/uv/*.cpp` is `#ifndef LEAN_EMSCRIPTEN`, and `io.cpp`'s `uv_fs_*`
-  calls pass no loop and no callback, so they run synchronously.
+  reaches it: every `src/runtime/uv/*.cpp` keeps its libuv calls under `#ifndef LEAN_EMSCRIPTEN` (on
+  wasm the file compiles to stubs), and `io.cpp`'s `uv_fs_*` calls pass no loop and no callback, so
+  they run synchronously.
 - The rest of Emscripten's pthread library keeps its unchecked allocations (the W1 design's hunks
   c-e, deferred by the user 2026-12-01): a mailbox that cannot grow drops the task, an async proxy
   record is written through a NULL copy, and a failed synchronous proxy returns 0. Upstream main
@@ -1833,7 +1834,7 @@ error, but its goal stays `⊢ (match finite s m e h with` on both passes, so th
   `module` file with `public import Lean` is 155,865 (149,895 on e4ef493 and on 0049 alone; stock
   127,639: a superset, as 0042 allows). The legacy `decide` on `Nat.toDigits` still fails, a known
   deviation (0042, "Unchanged on purpose": its body is only in `.olean.private`, which an import at
-  `.server` does not load).
+  `.server` does not use).
 - `lean.js` is not byte-identical to e4ef493's (the plan had expected it to be): it has the same
   length (117,883 B) and differs in 10 bytes, the 3 keys of `ASM_CONSTS`, the addresses of the
   EM_ASM strings, which moved by -2,080 bytes with the data segment. The glue's code is unchanged

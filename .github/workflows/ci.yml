@@ -6,6 +6,8 @@ on:
       - "reinstate-wasm"
     tags:
       - "*"
+      # the wasm64 toolchain's release tags: wasm64-build/publish-release.mjs publishes them, never this workflow
+      - "!lean-v*"
   pull_request:
   merge_group:
   schedule:

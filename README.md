@@ -50,9 +50,9 @@ What your browser and computer need:
 - **Memory:** about **2.5 GB of RAM** for a QED64 tab with Mathlib loaded. On
   an 8 GB machine, close other heavy tabs first.
 - **Download:** QED64's first Mathlib visit downloads about **460 MB** (the
-  runtime and two environment snapshots). A game downloads the 106 MB runtime
-  plus 154 to 362 MB for its environment. Later visits load from browser
-  storage: QED64 needs about 1.5 GB of it free, and each game 0.6 to 1.3 GB.
+  runtime and two environment snapshots). A game downloads the 110 MB runtime
+  plus about 150 to 360 MB for its environment. Later visits load from browser
+  storage: QED64 needs about 1.5 GB of it free, and a game 0.7 to 1.4 GB.
 - **Limits:** a browser gives Lean far less stack than a native process, so a
   very deeply recursive proof can fail in a tab with a stack error even though
   native Lean accepts it
@@ -189,8 +189,12 @@ Things to know:
   `[DEBUG:PROGRESS] Loading N modules...` progress lines, and also the error
   for a file that is not found.
 - A file that produces no messages prints nothing.
-- **There is no exit code.** A script should read stdout and stderr, treat any
-  `error` message as a failure, and stop the process itself.
+- **There is no exit code when Lean is done**, because the process keeps
+  running. A script should read stdout and stderr, and stop the process itself.
+  A failure is any `error` message, an `INTERNAL PANIC` or `ABORT:` line, or a
+  process that ends by itself with a nonzero code. To know that Lean is done,
+  end the file with a command that prints, such as `#print axioms t`, and wait
+  for its output.
 
 ### 4. Use Mathlib (about 1.18 GB more)
 

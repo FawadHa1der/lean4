@@ -64,6 +64,13 @@ ring) is [`../../EMBED-RUNTIME.md`](../../EMBED-RUNTIME.md); the release process
 | pack ↔ runtime | pack manifest `content.lean.version` === runtime manifest `leanVersion` | an olean is readable only by the Lean version that wrote it (the githash check is compiled off; the manifests are the trust root) |
 | release ↔ runtime | `release.json` `runtime.buildId` === manifest `buildId`; `gate.wasmSha256` === `files["lean.wasm"].sha256` | the gate must have run on exactly the released binary |
 
+The pack ↔ runtime rule is necessary, not sufficient: two releases can have the
+same Lean version and still not fit. `lean-v4.36.0-e4ef493` and
+`lean-v4.36.0-8143729` are both Lean 4.36.0, but their core libraries differ
+(`../../PATCHES.md`, 0050), and the rule accepts a mix of the two. Take the
+runtime, the packs and native64 from one release record, and compile your own
+`.olean` files against its packs, with its native64 or its runtime.
+
 Recorded, never compared: the kernel commit (`kernel.commit`), the commit whose
 compiler wrote each pack (`packs[].lean.compiler`), the Mathlib commit, the
 Docker image. They are provenance; two builds of the same source are expected to

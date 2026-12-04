@@ -26,11 +26,11 @@ owns the lanes inside its own repository. This file is the map and the order.
                        ▼
  [S]  SHIP GATE — run by the repository owner, never by the pipeline:
         import-release.sh publish <id> (record + tag, atomic push, GitHub, R2, each verified),
-        then upload-artifacts.sh, deploy-app.sh — per app
+        then per app: upload-artifacts.sh, git push (the push is the deploy)
 ```
 
-Everything up to [S] is local and reversible. Nothing in this pipeline pushes,
-uploads or deploys; `publish` (the owner's command) is the one step that does.
+Everything up to [S] is local and reversible. Nothing before [S] pushes, uploads
+or deploys; in [S] the owner does: `publish`, then each app's upload and push.
 
 ## Why a merge, and why a tag
 
@@ -365,12 +365,13 @@ asks the environment for its own facts: `isModule`, default privacy, meta
 attributes), released by value (RELEASE.md: by value only since 2026-11-01;
 `import-release.sh release vX.Y.Z --runtime <K'> --packs-from <dir of the kept
 browser packs> --note …`: its runtime and its `lean-lib` from K', native64 and
-the lists from the tag's import build dir, which must still exist, the browser
-packs copied byte for byte), and handed to QED64 as a
-KERNEL-ONLY bump: `adopt-release.sh` in its runtime-only mode (every served
-pack's raw digest is in the release's `packs`) with `--umbrella` (oleans and
-umbrella are reused), rebake, pyramid, promote (~500 MB upload: runtime chunks
-+ two snapshots). lean4game re-pairs its game snapshots the same way.
+the lists from the tag's import build dir, which must still exist (v4.36.0 has
+two: RELEASE.md, "Retention"), the browser packs copied byte for byte), and
+handed to QED64 as a KERNEL-ONLY bump: `adopt-release.sh` in its runtime-only
+mode (every served pack's raw digest is in the release's `packs`) with
+`--umbrella` (oleans and umbrella are reused), rebake, pyramid, promote (~350 MB
+upload: the two snapshots; the runtime went up with the release). lean4game
+re-pairs its game snapshots the same way.
 
 Since 0050 staging compares the core's bytes (`core-pairing.py release`,
 strict): every core file of the kept packs, and native64's core and generated C,
@@ -402,10 +403,8 @@ wasm64-lean-kernel/wasm64-build/import-release.sh publish <release id> --dry-run
 # pushes the line and the tag atomically, publishes ONE GitHub release (every asset SHA-256-verified before
 # it goes public) and copies to R2 in the served order, verified. Manual fallback: the commands
 # `import-release.sh release` prints (push --atomic …), without those checks.
-# QED64
-scripts/upload-artifacts.sh && scripts/deploy-app.sh && git push
-# lean4game
-scripts/upload-artifacts.sh && scripts/deploy-app.sh && git push      # + gh release create <tag> … for the bundles
+# QED64 (docs/DEPLOY.md; push main), then lean4game (wasm/DEPLOY.md; push wasm64-port), each from its landing commit
+scripts/upload-artifacts.sh && git push            # the push is the deploy: CI runs scripts/deploy-app.sh
 ```
 
 ## Scheduling
@@ -416,6 +415,7 @@ codes, so any scheduler can poll it. The heavy stages need this machine
 build) and the judgment points need a reviewer. The driver in use is a weekly
 scheduled agent session (`lean-release-watch`, Mondays 09:00): it runs
 `watch`; on exit code 10 it performs the trial `import`, reports conflicts and
-the drift list, leaves a conflicted checkout exactly as it found it, and stops
+the drift list (after a clean merge `delta`'s too, and the checkout stays on
+`import/<tag>`), leaves a conflicted checkout exactly as it found it, and stops
 — the hours-long stages (which also need an otherwise idle Docker VM) start
 only when the owner says go, and end at the ship gate above.
