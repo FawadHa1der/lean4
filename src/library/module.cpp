@@ -275,45 +275,48 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
     // `MapViewOfFileEx` addresses must be aligned to the "memory allocation granularity" (64KB).
     const size_t ALIGN = 1LL<<16;
     bool allow_closures = allow_closures_u8 != 0;
+    char const * olean_fn = lean_string_cstr(ofname);
 
     option_ref<object_ref> prev(oprev);
     object_ref cs_obj;
-    if (prev) {
-        cs_obj = prev.get_val();
-    } else {
-        // Derive a base address that is uniformly distributed but deterministic, and should most
-        // likely work for `mmap` on all interesting platforms.
-        // NOTE: an overlapping/non-compatible base address does not prevent the module from being
-        // imported, merely from using `mmap` for that.
-        // Start with a hash of the module name. While our string hash is a dubious 32-bit
-        // algorithm, the mixing of multiple `Name` parts seems to result in a nicely distributed
-        // 64-bit output.
-        size_t base_addr = name(mod, true).hash();
-        // x86-64 user space is currently limited to the lower 47 bits
-        // (https://en.wikipedia.org/wiki/X86-64#Virtual_address_space_details).
-        // On Linux at least, the stack grows down from ~0x7fff... followed by shared libraries,
-        // so reserve a bit of space for them (0x7fff...-0x7f00... = 1TB).
-        base_addr = base_addr % 0x7f0000000000;
-        base_addr = base_addr & ~(ALIGN - 1);
-        std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
-        cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
-                                         std::move(dep_regions), allow_closures));
-    }
-
-    object_compactor & compactor = *to_compactor(cs_obj.raw());
-
-    char const * olean_fn = lean_string_cstr(ofname);
-    // We first write to a temp file and then move it to the correct path (possibly deleting an
-    // older file) so that we neither expose partially-written files nor modify possibly
-    // memory-mapped files.
-#ifdef LEAN_WINDOWS
-    uint32_t pid = GetCurrentProcessId();
-#else
-    uint32_t pid = getpid();
-#endif
-    std::string olean_tmp_fn = std::string(olean_fn) + ".tmp." + std::to_string(pid);
+    std::string olean_tmp_fn;
+    bool created_tmp = false;
 
     try {
+        if (prev) {
+            cs_obj = prev.get_val();
+        } else {
+            // Derive a base address that is uniformly distributed but deterministic, and should most
+            // likely work for `mmap` on all interesting platforms.
+            // NOTE: an overlapping/non-compatible base address does not prevent the module from being
+            // imported, merely from using `mmap` for that.
+            // Start with a hash of the module name. While our string hash is a dubious 32-bit
+            // algorithm, the mixing of multiple `Name` parts seems to result in a nicely distributed
+            // 64-bit output.
+            size_t base_addr = name(mod, true).hash();
+            // x86-64 user space is currently limited to the lower 47 bits
+            // (https://en.wikipedia.org/wiki/X86-64#Virtual_address_space_details).
+            // On Linux at least, the stack grows down from ~0x7fff... followed by shared libraries,
+            // so reserve a bit of space for them (0x7fff...-0x7f00... = 1TB).
+            base_addr = base_addr % 0x7f0000000000;
+            base_addr = base_addr & ~(ALIGN - 1);
+            std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
+            cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
+                                             std::move(dep_regions), allow_closures));
+        }
+
+        object_compactor & compactor = *to_compactor(cs_obj.raw());
+
+        // We first write to a temp file and then move it to the correct path (possibly deleting an
+        // older file) so that we neither expose partially-written files nor modify possibly
+        // memory-mapped files.
+#ifdef LEAN_WINDOWS
+        uint32_t pid = GetCurrentProcessId();
+#else
+        uint32_t pid = getpid();
+#endif
+        olean_tmp_fn = std::string(olean_fn) + ".tmp." + std::to_string(pid);
+        created_tmp = true;
         std::ofstream out(olean_tmp_fn, std::ios_base::binary);
 
         // NOTE: each section's data MUST be reserved in the compactor buffer, even when
@@ -379,8 +382,11 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             // IO.Error type; `errno` is not reliable set by iostream.
             throw exception((sstream() << "failed to create file").str());
         }
-    } catch (exception & ex) {
-        std::remove(olean_tmp_fn.c_str());
+    } catch (interrupted & ex) {
+        if (created_tmp) std::remove(olean_tmp_fn.c_str());
+        return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << ex.what()).str());
+    } catch (std::exception & ex) {
+        if (created_tmp) std::remove(olean_tmp_fn.c_str());
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << ex.what()).str());
     }
 
