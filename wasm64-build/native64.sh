@@ -107,7 +107,11 @@ stage1_pass() {
   docker info >/dev/null 2>&1 || die "Docker is not running (open -a Docker)"
   # One recipe: $IMG is the image of HEAD's docker-wasm64, built here (the first step of a build since
   # 0050; build.sh builds it again, a cache hit) from sources that are COMMIT's
-  docker build -t "$IMG" "$REPO/docker-wasm64"
+  DOCKER_BUILD_ARGS=()
+  if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+    DOCKER_BUILD_ARGS+=(--secret "id=extra_ca,src=${SSL_CERT_FILE}")
+  fi
+  docker build "${DOCKER_BUILD_ARGS[@]}" -t "$IMG" "$REPO/docker-wasm64"
   mkdir -p "$OUT" "$BD/ccache-native"
   # a stage1 rebuild unpairs whatever the stage2 pass checked
   rm -f "$OUT/STAGE1-COMMIT" "$OUT/NATIVE-COMMIT" "$OUT/NATIVE-STAGE"

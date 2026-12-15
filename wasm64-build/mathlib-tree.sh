@@ -148,6 +148,13 @@ DOCKER_USER_ARGS=()
 if [ "$(uname -s)" = "Linux" ]; then
   DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home)
 fi
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_USER_ARGS+=(-v "${SSL_CERT_FILE}:/etc/ssl/certs/ca-certificates.crt:ro"
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+    -e NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt)
+fi
 run() {
   docker run --rm \
     "${DOCKER_USER_ARGS[@]}" \

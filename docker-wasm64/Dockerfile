@@ -7,12 +7,16 @@ ARG LEAN_EMSCRIPTEN_REPO=https://github.com/FawadHa1der/lean-emscripten.git
 ARG LEAN_EMSCRIPTEN_COMMIT=8574357feb44dce92d509d46b5352b6830e242d1
 ARG LEAN_EMSCRIPTEN_TOOLCHAIN=leanprover/lean4:v4.37.0
 
-RUN apt-get update \
+RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
+    apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       git \
  && rm -rf /var/lib/apt/lists/* \
+ && if [ -s /run/secrets/extra_ca ]; then \
+      cp /run/secrets/extra_ca /etc/ssl/certs/ca-certificates.crt; \
+    fi \
  && curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
       | sh -s -- -y --default-toolchain "${LEAN_EMSCRIPTEN_TOOLCHAIN}" \
  && export PATH="/root/.elan/bin:${PATH}" \

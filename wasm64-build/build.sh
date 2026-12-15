@@ -54,7 +54,11 @@ fi
 mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache" "$BUILD_DIR/em-cache"
 printf '%s\n%s\n' "${NS1_COMMIT:-unrecorded}" "$NS1_ID" > "$BUILD_DIR/PREV-STAGE"
 echo "=== [1/5] docker image ==="
-docker build -t "$IMG" "$REPO/docker-wasm64"
+DOCKER_BUILD_ARGS=()
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_BUILD_ARGS+=(--secret "id=extra_ca,src=${SSL_CERT_FILE}")
+fi
+docker build "${DOCKER_BUILD_ARGS[@]}" -t "$IMG" "$REPO/docker-wasm64"
 DOCKER_USER_ARGS=()
 if [ "$(uname -s)" = "Linux" ]; then
   DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home -e CCACHE_DIR=/ccache)
