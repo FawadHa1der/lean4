@@ -33,15 +33,30 @@ RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
 
 FROM emscripten/emsdk:7.0.3
 
-# Native stage0 needs the host libuv headers/library. The wasm stage builds its
-# own patched libuv through lean-emscripten.
-RUN apt-get update \
+# Native stage0/stage1/stage2 need host libuv >= 1.50 (Lean v4.37.0 uses UV_ENOEXEC
+# and pins libuv v1.53.0; Ubuntu 24.04's libuv1-dev is 1.48.0). The wasm stage builds
+# its own patched libuv v1.53.0 through lean-emscripten.
+ARG LIBUV_VERSION=v1.53.0
+RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
+    apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ccache \
       libssl-dev \
-      libuv1-dev \
       pkg-config \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && CA_ENV="" \
+ && if [ -s /run/secrets/extra_ca ]; then CA_ENV="GIT_SSL_CAINFO=/run/secrets/extra_ca"; fi \
+ && env ${CA_ENV} git clone --depth 1 --branch "${LIBUV_VERSION}" https://github.com/libuv/libuv.git /tmp/libuv \
+ && cmake -S /tmp/libuv -B /tmp/libuv/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DLIBUV_BUILD_TESTS=OFF \
+      -DLIBUV_BUILD_BENCH=OFF \
+ && cmake --build /tmp/libuv/build -j"$(nproc)" \
+ && cmake --install /tmp/libuv/build \
+ && ldconfig \
+ && rm -rf /tmp/libuv \
+ && grep -q UV_ENOEXEC /usr/local/include/uv/errno.h
 
 # Keep a stable /emsdk/node/current symlink for ProofWidgets / mathlib-tree.sh
 # across emsdk Node version bumps.
