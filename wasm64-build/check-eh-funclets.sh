@@ -20,7 +20,12 @@ STAGE1="${1:?usage: check-eh-funclets.sh <stage1 build dir> <scratch dir>}"
 OUT="${2:?usage: check-eh-funclets.sh <stage1 build dir> <scratch dir>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CC_JSON="$STAGE1/compile_commands.json"
-NOCLN="-mllvm -disable-cleanups"
+# LLVM 24 renamed `-disable-cleanups` to `-win-eh-prepare-cleanups=false`.
+if em++ -x c++ /dev/null -c -mllvm -win-eh-prepare-cleanups=false -o /dev/null 2>/dev/null; then
+  NOCLN="-mllvm -win-eh-prepare-cleanups=false"
+else
+  NOCLN="-mllvm -disable-cleanups"
+fi
 unset EM_COMPILER_WRAPPER   # no ccache: both compiles must really run
 rm -rf "$OUT"; mkdir -p "$OUT"
 fail=0
