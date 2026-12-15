@@ -56,7 +56,8 @@ RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
  && cmake --install /tmp/libuv/build \
  && ldconfig \
  && rm -rf /tmp/libuv \
- && grep -q UV_ENOEXEC /usr/local/include/uv/errno.h
+ && grep -q ENOEXEC /usr/local/include/uv.h \
+ && pkg-config --atleast-version=1.53.0 libuv
 
 # Keep a stable /emsdk/node/current symlink for ProofWidgets / mathlib-tree.sh
 # across emsdk Node version bumps.
