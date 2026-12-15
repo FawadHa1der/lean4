@@ -59,7 +59,8 @@ for i, e in enumerate(json.load(open(cc))):
 PY
 NJOBS="$(grep -c . "$OUT/tu-jobs.sh" || true)"
 [ "$NJOBS" -gt 0 ] || { say "no C++ entries in $CC_JSON"; exit 1; }
-tr '\n' '\0' < "$OUT/tu-jobs.sh" | xargs -0 -P "$(nproc)" -I{} bash -c '{} || echo "COMPILE FAILED: {}"' > "$OUT/tu-compile.log" 2>&1 || true
+JOBS="${JOBS:-$(nproc)}"
+tr '\n' '\0' < "$OUT/tu-jobs.sh" | xargs -0 -P "$JOBS" -I{} bash -c '{} || echo "COMPILE FAILED: {}"' > "$OUT/tu-compile.log" 2>&1 || true
 if grep -q 'COMPILE FAILED' "$OUT/tu-compile.log"; then say "compiles failed ($OUT/tu-compile.log)"; grep 'COMPILE FAILED' "$OUT/tu-compile.log" | head -3; exit 1; fi
 same=0; diffs=0
 for o in "$OUT"/tu/base/*.o; do
@@ -78,26 +79,37 @@ mapfile -t LIBS < <(cd "$LIBDIR" && ls *except*.a 2>/dev/null | grep -v noexcept
 [ "${#LIBS[@]}" -gt 0 ] || { say "no EH-mode system library in $LIBDIR after the probe link"; exit 1; }
 # Emscripten builds system libraries hermetically (it drops EMCC_CFLAGS), so the library's own
 # compile commands are taken from `embuilder -v` and replayed twice, as for the build's C++ above.
-# They name their sources relative to their build dir, which since emsdk 6.0.10 (emscripten#27694)
-# is <cache>/build/<lib dir>/<lib>-tmp, <lib dir> being wasm64-emscripten for this build (no LTO, no
-# PIC): four levels below the Emscripten root (three under 6.0.5's <cache>/build/<lib>-tmp).
+# lean-emscripten invokes clang/clang++ directly with absolute source paths and `-o <tmp>.o`;
+# upstream emsdk invokes emcc/em++ with paths relative to <cache>/build/wasm64-emscripten/<lib>-tmp.
 EMROOT="$(dirname "$(command -v emcc)")"; LIBCWD="$CACHE/build/wasm64-emscripten/eh-funclet-guard"; mkdir -p "$LIBCWD"
-[ "$(cd "$LIBCWD/../../../.." && pwd -P)" = "$(cd "$EMROOT" && pwd -P)" ] \
-  || { say "the cache is not at <emscripten>/cache ($CACHE): cannot replay the library commands"; exit 1; }
 for l in "${LIBS[@]}"; do
   embuilder build "$l" --wasm64 --force -v > "$OUT/libs/$l.log" 2>&1 || { say "embuilder $l failed"; tail -5 "$OUT/libs/$l.log"; exit 1; }
   python3 - "$OUT/libs/$l.log" "$OUT/libs/$l" "$LIBCWD" "$NOCLN" > "$OUT/libs/$l.jobs.sh" <<'PY'
 import os, shlex, sys
 log, out, cwd, nocln = sys.argv[1:5]
-# a line is `"<emscripten>/em++" -c <flags> <sources...>` (quoted or not; libc++ batches many sources)
 n = 0
 for line in open(log):
     a = line.strip()
-    if not a.startswith(('"', '/')) or " -c " not in f" {a} ": continue
-    args = shlex.split(a)
-    if not os.path.basename(args[0]).startswith(("emcc", "em++")): continue
-    srcs = [x for x in args[1:] if not x.startswith("-") and x.endswith((".c", ".cpp", ".cc", ".cxx", ".S", ".s"))]
-    flags = [x for x in args if x not in srcs]
+    if not a.startswith(('"', "'", '/')) or " -c " not in f" {a} ": continue
+    try:
+        args = shlex.split(a)
+    except ValueError:
+        continue
+    if not args: continue
+    tool = os.path.basename(args[0])
+    if not (tool.startswith(("emcc", "em++", "clang")) and not tool.endswith("-scan-deps")):
+        continue
+    # Strip any existing `-o <out>` (lean-emscripten emits `-c <src> -o <tmp.o>` per file)
+    cleaned = []
+    i = 0
+    while i < len(args):
+        if args[i] == "-o" and i + 1 < len(args):
+            i += 2
+            continue
+        cleaned.append(args[i])
+        i += 1
+    srcs = [x for x in cleaned[1:] if not x.startswith("-") and x.endswith((".c", ".cpp", ".cc", ".cxx", ".S", ".s"))]
+    flags = [x for x in cleaned if x not in srcs]
     for src in srcs:
         n += 1
         for mode, extra in (("base", []), ("nocln", nocln.split())):
@@ -106,7 +118,7 @@ for line in open(log):
 PY
   NL="$(grep -c . "$OUT/libs/$l.jobs.sh" || true)"
   [ "$NL" -gt 0 ] || { say "$l: no compile commands in embuilder -v output ($OUT/libs/$l.log): method blind"; fail=1; continue; }
-  tr '\n' '\0' < "$OUT/libs/$l.jobs.sh" | xargs -0 -P "$(nproc)" -I{} bash -c '{} || echo "COMPILE FAILED: {}"' > "$OUT/libs/$l.compile.log" 2>&1 || true
+  tr '\n' '\0' < "$OUT/libs/$l.jobs.sh" | xargs -0 -P "$JOBS" -I{} bash -c '{} || echo "COMPILE FAILED: {}"' > "$OUT/libs/$l.compile.log" 2>&1 || true
   if grep -q 'COMPILE FAILED' "$OUT/libs/$l.compile.log"; then say "$l: replayed compiles failed ($OUT/libs/$l.compile.log)"; fail=1; continue; fi
   ld=0; ls=0
   for o in "$OUT/libs/$l/base"/*.o; do

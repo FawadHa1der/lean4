@@ -211,7 +211,7 @@ lake: $(OUTBIN)/lake$(EXE)
 # compiled by this link and by no other
 $(OUTBIN)/lean$(EXE): $(OUTLIB)/libInit_shared$(SO) $(OUTLIB)/libleanshared_3$(SO) $(OUTLIB)/libleanshared_2$(SO) $(OUTLIB)/libleanshared_1$(SO) $(OUTLIB)/libleanshared$(SO) ${LIB}/temp/libleanmain.a ${LEAN_EXE_LINK_DEPS} ${LEAN_WASM_SYMTAB}
 	$(link-preamble)
-	$(LEANC_SH) ${LIB}/temp/libleanmain.a ${LEAN_WASM_SYMTAB} ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${CMAKE_DYN_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEANC_OPTS} -o $@
+	$(LEANC_SH) ${LIB}/temp/libleanmain.a ${LEAN_WASM_SYMTAB} ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${CMAKE_DYN_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEAN_WASM_ELASTIC_FLAGS} ${LEANC_OPTS} -o $@
 
 lean: $(OUTBIN)/lean$(EXE)
 

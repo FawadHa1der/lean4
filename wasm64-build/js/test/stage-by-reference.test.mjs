@@ -934,26 +934,26 @@ test("stage-release.sh by value: a runtime whose recipe names another base is re
   fs.writeFileSync(path.join(K, "native", "NATIVE-COMMIT"), `${NATIVE}\n`);
   fs.writeFileSync(path.join(K, "mathlib", "MATHLIB-COMMIT"), "5ed2965256430c3649e86755f9576b54eca72435\n");
   fs.writeFileSync(path.join(K, "native", "stage1", "bin", "lean"), "#!/bin/sh\n", { mode: 0o755 });
-  // two docker-wasm64 recipe commits: the script's base (it names emscripten/emsdk:7.0.0) and an older one
+  // two docker-wasm64 recipe commits: the script's base (it names emscripten/emsdk:7.0.3) and an older one
   const R7 = "7".repeat(40), R6 = "6".repeat(40);
-  const FROM = `${R7}=emscripten/emsdk:7.0.0;${R6}=emscripten/emsdk:6.0.5`;
+  const FROM = `${R7}=emscripten/emsdk:7.0.3;${R6}=emscripten/emsdk:6.0.5`;
   const env = (recipes, more = {}) => ({ STAGE_TEST_PATCHES: w.patches, QED64_BUILD_DIR: K, STAGE_TEST_RECIPES: recipes, STAGE_TEST_FROM: FROM, ...more });
-  const notLocal = /^stage-release: toolchain image qed64-toolchain:emsdk-7\.0\.0-0049 is not local \(docker build docker-wasm64\)$/m;
+  const notLocal = /^stage-release: toolchain image qed64-toolchain:lean-emscripten-7\.0\.3 is not local \(docker build docker-wasm64\)$/m;
   const cases = [
     // [label, env, the refusal on stderr, the note on stdout (null: none), Docker asked]
     ["the runtime built on emsdk 6.0.5's recipe (a re-cut of an older release from a later script)", env(`${RT_KERNEL}=${R6}`),
-      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), but this script records qed64-toolchain:emsdk-7\.0\.0-0049 on emscripten\/emsdk:7\.0\.0: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
+      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), but this script records qed64-toolchain:lean-emscripten-7\.0\.3 on emscripten\/emsdk:7\.0\.3: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
     ["the runtime built on the same base from another Dockerfile (a re-cut of e4ef493, before 0049, from this line)",
       env(`${RT_KERNEL}=${R7}`, { STAGE_TEST_IMAGE_DIFF: "docker-wasm64/Dockerfile" }),
-      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 7777777777, whose Dockerfile is not HEAD's, but this script records qed64-toolchain:emsdk-7\.0\.0-0049, the image of HEAD's Dockerfile: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
+      /^stage-release: kernel 1234567890 was built from the docker-wasm64 recipe at 7777777777, whose Dockerfile is not HEAD's, but this script records qed64-toolchain:lean-emscripten-7\.0\.3, the image of HEAD's Dockerfile: stage it from a commit whose stage-release\.sh names that recipe's image \(an older release's re-cut: a branch off its record commit, RELEASE\.md\)$/m, null, false],
     ["no docker-wasm64 commit in the runtime's history", env(`${RT_KERNEL}=`),
       /^stage-release: no commit in 1234567890's history touches docker-wasm64: no toolchain recipe to record$/m, null, false],
     ["a recipe whose Dockerfile cannot be read", env(`${RT_KERNEL}=${"5".repeat(40)}`),
       /^stage-release: cannot read docker-wasm64\/Dockerfile at 5555555555$/m, null, false],
     ["the script's recipe, native64 of the same: no note", env(`${RT_KERNEL}=${R7};${NATIVE}=${R7}`), notLocal, null, true],
-    ["the script's base pinned by digest in the recipe", { ...env(`${RT_KERNEL}=${R7}`), STAGE_TEST_FROM: `${R7}=emscripten/emsdk:7.0.0@sha256:${"a".repeat(64)}` }, notLocal, null, true],
+    ["the script's base pinned by digest in the recipe", { ...env(`${RT_KERNEL}=${R7}`), STAGE_TEST_FROM: `${R7}=emscripten/emsdk:7.0.3@sha256:${"a".repeat(64)}` }, notLocal, null, true],
     ["native64 built with another recipe (a runtime-only cut across an emsdk move): noted", env(`${RT_KERNEL}=${R7};${NATIVE}=${R6}`, { STAGE_TEST_RECIPE_DIFF: "docker-wasm64/Dockerfile" }), notLocal,
-      /^note: native64 \(857544b439\) and the packs it compiled were built with the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), not the runtime's at 7777777777 \(FROM emscripten\/emsdk:7\.0\.0\), which the docker block records$/m, true],
+      /^note: native64 \(857544b439\) and the packs it compiled were built with the docker-wasm64 recipe at 6666666666 \(FROM emscripten\/emsdk:6\.0\.5\), not the runtime's at 7777777777 \(FROM emscripten\/emsdk:7\.0\.3\), which the docker block records$/m, true],
   ];
   for (const [label, extra, refusal, note, dockerAsked] of cases) {
     const out = path.join(w.S, `out by value ${label}`);
@@ -964,7 +964,7 @@ test("stage-release.sh by value: a runtime whose recipe names another base is re
     if (note) assert.match(r.stdout, note, label);
     else assert.doesNotMatch(r.stdout, /^note: /m, label);
     const docker = w.calls().filter((c) => c.tool === "docker").map((c) => c.argv.slice(0, 3).join(" "));
-    assert.deepEqual(docker, dockerAsked ? ["image inspect qed64-toolchain:emsdk-7.0.0-0049"] : [], label);
+    assert.deepEqual(docker, dockerAsked ? ["image inspect qed64-toolchain:lean-emscripten-7.0.3"] : [], label);
     assert.equal(fs.existsSync(out), false, `${label}: nothing written`);
   }
 });

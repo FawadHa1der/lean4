@@ -219,7 +219,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     # must reach every compile: -pthread (atomics/TLS) and the EH mode. Flags
     # that only shape the final JS/wasm output live in EMSCRIPTEN_LINK_SETTINGS
     # so that link-only experiments keep the ccache'd objects valid.
-    set(EMSCRIPTEN_SETTINGS "-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -pthread")
+    set(EMSCRIPTEN_SETTINGS "-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -pthread -mtail-call")
     # the funclet guard recompiles every C++ translation unit with its exact command
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -231,7 +231,10 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     # -sDEFAULT_TO_CXX=1: the wasm executables link through leanc, i.e. emcc, not em++, and emcc
     # ignores -lstdc++. Since emsdk 6.0.6 (emscripten#27469) emcc links libc++ and libc++abi only
     # as em++ or with DEFAULT_TO_CXX, so without it the `lean` link misses the C++ runtime.
-    set(EMSCRIPTEN_LINK_SETTINGS "-sALLOW_MEMORY_GROWTH=1 -sINCOMING_MODULE_JS_API=print,printErr,setStatus,locateFile,mainScriptUrlOrBlob,INITIAL_MEMORY,wasmMemory,noInitialRun,preRun,onRuntimeInitialized,onAbort,onExit,arguments,ENV -sMALLOC=mimalloc -sDEFAULT_TO_CXX=1")
+    # Tier-1 stack-budget and link-safety passes (lean-emscripten): local coloring, Wasm tail calls
+    # with shadow-stack SP hoisting, explicit out-of-line lean_apply_* frames, fail-closed signature
+    # mismatch detection, and throwing C++ operator new under mimalloc.
+    set(EMSCRIPTEN_LINK_SETTINGS "-sALLOW_MEMORY_GROWTH=1 -sINCOMING_MODULE_JS_API=print,printErr,setStatus,locateFile,mainScriptUrlOrBlob,INITIAL_MEMORY,wasmMemory,noInitialRun,preRun,onRuntimeInitialized,onAbort,onExit,arguments,ENV -sMALLOC=mimalloc -sDEFAULT_TO_CXX=1 -sWASM_LOCAL_COLORING=1 -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1 -sWASM_NO_INLINE_FUNCS=lean_apply_1,lean_apply_2,lean_apply_3,lean_apply_4,lean_apply_5,lean_apply_6,lean_apply_7,lean_apply_8,lean_apply_9,lean_apply_10,lean_apply_11,lean_apply_12,lean_apply_13,lean_apply_14,lean_apply_15,lean_apply_16,lean_apply_m,lean_apply_n -sERROR_ON_SIGNATURE_MISMATCH=1 -sMIMALLOC_NEW_THROWS=1")
 
   # EMSCRIPTEN_DEBUG: Enable readable function names and assertions for debugging
   # This makes the WASM larger and slower but shows actual function names in stack traces
@@ -1063,6 +1066,15 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   # executable that links leancpp has no table, and the reference from
   # library/wasm_symtab.cpp to its data is undefined there.
   set(LEAN_WASM_SYMTAB "${LIB}/temp/lean_wasm_symtab.c")
+  # Profile A surgical Elastic Linear Stack (lean-emscripten): protects the direct-call C++
+  # kernel type checker and IR interpreter on the main `lean` executable alone (other wasm
+  # binaries do not link these symbols and would fail the glob-drift guard).
+  option(LEAN_ELASTIC_STACK "Enable lean-emscripten surgical Elastic Linear Stack on kernel/IR interpreter" ON)
+  if(LEAN_ELASTIC_STACK)
+    set(LEAN_WASM_ELASTIC_FLAGS "-sELASTIC_STACK=1 '-sELASTIC_STACK_ONLY=*lean::type_checker::*,*lean::ir::interpreter::*' -sELASTIC_STACK_SEGMENT_DEPTH=64 -sELASTIC_STACK_MAX_BYTES=67108864 -sELASTIC_STACK_STATS=1 -sELASTIC_STACK_INTRINSICS=1")
+  else()
+    set(LEAN_WASM_ELASTIC_FLAGS "")
+  endif()
 endif()
 
 # Build the compiler using the bootstrapped C sources for stage0, and use
