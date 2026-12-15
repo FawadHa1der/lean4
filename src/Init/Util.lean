@@ -86,7 +86,7 @@ Returns the address at which an object is allocated.
 
 This function is unsafe because it can distinguish between definitionally equal values.
 -/
-@[extern "lean_ptr_addr"]
+@[extern "lean_ptr_addr", never_extract]
 unsafe opaque ptrAddrUnsafe {α : Type u} (a : @& α) : USize
 
 /--
@@ -95,7 +95,7 @@ Returns `true` if `a` is an exclusive object.
 An object is exclusive if it is single-threaded and its reference counter is 1. This function is
 unsafe because it can distinguish between definitionally equal values.
 -/
-@[extern "lean_is_exclusive_obj"]
+@[extern "lean_is_exclusive_obj", never_extract]
 unsafe opaque isExclusiveUnsafe {α : Type u} (a : @& α) : Bool
 
 set_option linter.unusedVariables.funArgs false in
@@ -178,3 +178,23 @@ cannot use `withPtrEq` directly; see the docstring of `withPtrEq`.
 
 @[implemented_by withPtrAddrUnsafe]
 def withPtrAddr {α : Type u} {β : Type v} (a : α) (k : USize → β) (h : ∀ u₁ u₂, k u₁ = k u₂) : β := k 0
+
+set_option linter.unusedVariables.funArgs false in
+@[inline] unsafe def withIsExclusiveUnsafe {α : Type u} {β : Type v} (a : @& α) (k : Bool → β)
+    (h : k true = k false) : β :=
+  k (isExclusiveUnsafe a)
+
+/--
+Checks whether `a` is exclusive at runtime, applying `k` to the verdict. This can be used, for
+example, to skip caching values that are not referenced from anywhere else. This function is
+safe because of the proof obligation `h`, which ensures that the result does not depend on the
+answer.
+ 
+This function is a safe wrapper around `isExclusive`. Logically, it is `k false`. 
+
+Being exclusive does not imply that `a` can be updated in place: that also requires the caller
+to own `a` rather than borrow it.
+-/
+@[implemented_by withIsExclusiveUnsafe]
+def withIsExclusive {α : Type u} {β : Type v} (a : @& α) (k : Bool → β) (h : k true = k false) : β :=
+  k false
