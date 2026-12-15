@@ -2990,29 +2990,21 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
 
 /--
 The public constant map of a shared environment entering the module system (`setIsModule`):
-`finalizeImport`'s loop for a `module` importer, over every module with data instead of the
-publicly imported ones, duplicates merged with `subsumesInfo` as there. `moduleData` holds each
-module's main data: its base `.olean` part (`publicModule?`), or, for a module that was
-`import all`ed, its `.olean.private` part where the tree ships one.
+`finalizeImport`'s lazy trie merge for a `module` importer, over every module with data instead of
+only the publicly imported ones, duplicates merged with `resolveImportedEntry` as there.
+`moduleData` holds each module's main data: its base `.olean` part (`publicModule?`), or, for a
+module that was `import all`ed, its `.olean.private` part where the tree ships one.
 -/
-private def publicConstantMapOfHeader (header : EnvironmentHeader) :
-    Std.HashMap Name ConstantInfo := Id.run do
-  let mut numPublicConsts := 0
-  for mod in header.modules, data in header.moduleData do
-    if mod.hasData then
-      numPublicConsts := numPublicConsts + data.constants.size
-  let mut publicConstantMap : Std.HashMap Name ConstantInfo :=
-    Std.HashMap.emptyWithCapacity (capacity := numPublicConsts)
-  for mod in header.modules, data in header.moduleData do
-    unless mod.hasData do continue
-    for cname in data.constNames, cinfo in data.constants do
-      match publicConstantMap.getThenInsertIfNew? cname cinfo with
-      | (cinfoPrev?, constantMap') =>
-        publicConstantMap := constantMap'
-        if let some cinfoPrev := cinfoPrev? then
-          if subsumesInfo publicConstantMap cinfo cinfoPrev then
-            publicConstantMap := publicConstantMap.insert cname cinfo
-  return publicConstantMap
+private def publicImportedConstsOfHeader (header : EnvironmentHeader) :
+    ImportedConsts ConstantInfo := Id.run do
+  let mut publicTrees := #[]
+  for h : modIdx in *...header.modules.size do
+    if header.modules[modIdx].hasData then
+      if let some data := header.moduleData[modIdx]? then
+        if let some trie := data.constTrie? then
+          publicTrees := publicTrees.push (modIdx, trie)
+  let publicFind? := (ImportedConsts.mergeModuleTreesLazy publicTrees).find?
+  return ImportedConsts.mergeModuleTreesLazy publicTrees (resolveImportedEntry publicFind?)
 
 /--
 Sets `env.header.isModule`, the flag that selects module-system semantics for the file being
@@ -3025,7 +3017,7 @@ copy must carry the flag of the file it is handed to, not the one it was importe
 A shared environment is imported for a legacy file, and its header's import flags are another
 file's, so entering the module system treats every imported module as publicly imported in every
 phase. It builds the public constant map, which `finalizeImport` builds only for a `module`
-importer (`publicConstantMapOfHeader`; without it, a `public` declaration resolved no imported
+importer (`publicImportedConstsOfHeader`; without it, a `public` declaration resolved no imported
 name at all, "Unknown identifier `Nat`"), and sets `isExported` on each module with data and
 `irPhases := .all` (the wasm build loads every module's IR), which the `meta`, `@[inline]` and
 namespace checks read. A superset of stock: a file's private and `meta` imports count as public
@@ -3042,7 +3034,7 @@ def Environment.setIsModule (env : Environment) (isModule : Bool) : Environment 
   }
   let env := if isModule then
       { env with base.public := { env.base.private with
-          constants := SMap.fromHashMap (publicConstantMapOfHeader env.header) false
+          constants := { map₁ := publicImportedConstsOfHeader env.header }
           header.regions := #[] } }
     else env
   { env with
