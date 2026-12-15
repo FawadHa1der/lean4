@@ -281,6 +281,7 @@ export function readWasm(bytes) {
   try {
     if (b.length < 8 || b[0] !== 0 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d) fail("no wasm magic");
     at = 8;
+    let definedMemories = 0;
     const customs = [], imports = [], exports = new Map();
     while (at < b.length) {
       const id = byte(), size = uleb(), end = at + size;
@@ -293,12 +294,14 @@ export function readWasm(bytes) {
           else if (kind === 3) { reftype(); byte(); } else if (kind === 4) { byte(); uleb(); } else fail(`import kind ${kind}`);
           imports.push({ module, field, kind });
         }
+      } else if (id === 5) {
+        definedMemories = uleb();
       } else if (id === 7) {
         for (let n = uleb(); n > 0; n--) { const e = name(), kind = byte(); uleb(); exports.set(e, kind); }
       }
       at = end;
     }
-    return { ok: true, customs, imports, exports };
+    return { ok: true, customs, imports, exports, definedMemories };
   } catch (e) {
     return { ok: false, error: e.message };
   }

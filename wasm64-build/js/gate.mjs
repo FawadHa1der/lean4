@@ -49,7 +49,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseSeed, pthreadPool, staticChecks } from "./runtime-contract.mjs";
+import { parseSeed, pthreadPool, readWasm, staticChecks } from "./runtime-contract.mjs";
 
 // The runner harnesses live alongside this gate (self-contained build dir).
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -227,11 +227,12 @@ gate(pool.size === 24, "the glue allocates the 24-Worker pthread pool at start-u
 // (import-release.sh gate-dir) S2 also checks src/emscripten-exports.seed.txt.
 const seedFile = path.join(root, "..", "..", "src", "emscripten-exports.seed.txt");
 const seed = fs.existsSync(seedFile) ? parseSeed(fs.readFileSync(seedFile, "utf8")) : null;
-const statics = (() => {
-  let wasmBytes;
-  try { wasmBytes = fs.readFileSync(path.join(artifact, "bin/lean.wasm")); } catch { wasmBytes = new Uint8Array(0); }
-  return staticChecks({ glue, wasmBytes, seed });
+const wasmBytes = (() => {
+  try { return fs.readFileSync(path.join(artifact, "bin/lean.wasm")); } catch { return new Uint8Array(0); }
 })();
+const wasmInfo = readWasm(wasmBytes);
+const hasElasticStack = !!wasmInfo.ok && wasmInfo.definedMemories >= 1;
+const statics = staticChecks({ glue, wasmBytes, seed });
 const is0039 = statics.level === "0039";
 for (const r of statics.results) {
   if (r.note) console.log(`note  ${r.label}`);
@@ -455,9 +456,18 @@ gate(deepMeta.includes(GUARD_TEXT_META) && /DEEP SURVIVED/.test(deepMeta) && !ov
   "deep recursion at Chrome's stack (Meta): 0036's message in full, the thread survives",
   overflowed(deepMeta) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepMeta) ? "no result" : deepMeta.includes(GUARD_TEXT_META) ? "" : GUARD_REWORDED);
 const deepKernel = stripDebug((await runLean(readProbe("deep-recursion-kernel.lean"), "deep-kernel", CHROME)).stdout);
-gate(deepKernel.includes(GUARD_TEXT_KERNEL) && /DEEP SURVIVED/.test(deepKernel) && !overflowed(deepKernel),
-  "deep recursion at Chrome's stack (kernel): 0036's message in full, the thread survives",
-  overflowed(deepKernel) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepKernel) ? "no result" : deepKernel.includes(GUARD_TEXT_KERNEL) ? "" : GUARD_REWORDED);
+if (hasElasticStack) {
+  gate(!/error/i.test(deepKernel) && /DEEP SURVIVED/.test(deepKernel) && !overflowed(deepKernel),
+    "[ElasticStack] deep recursion at Chrome's stack (kernel Fin 320): proves cleanly without exhausting the engine stack",
+    overflowed(deepKernel) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepKernel) ? "no result"
+      : /error/i.test(deepKernel) ? deepKernel.split("\n").find((l) => /error/i.test(l))?.slice(0, 160) : "proved cleanly");
+  gate(Buffer.from(wasmBytes).includes(Buffer.from(GUARD_TEXT_KERNEL, "utf8")),
+    "[ElasticStack] 0036's kernel guard message remains embedded in lean.wasm (fallback + consumer phrase pin)");
+} else {
+  gate(deepKernel.includes(GUARD_TEXT_KERNEL) && /DEEP SURVIVED/.test(deepKernel) && !overflowed(deepKernel),
+    "deep recursion at Chrome's stack (kernel): 0036's message in full, the thread survives",
+    overflowed(deepKernel) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepKernel) ? "no result" : deepKernel.includes(GUARD_TEXT_KERNEL) ? "" : GUARD_REWORDED);
+}
 const deepRoomy = stripDebug((await runLean(readProbe("deep-recursion.lean"), "deep-roomy")).stdout);
 gate(/DEEP SURVIVED/.test(deepRoomy) && !/error/i.test(deepRoomy),
   "the same Meta proof at the default stack still checks (the probe does not cost valid proofs)",
@@ -474,10 +484,32 @@ const shownCodes = (site) => { const c = codesOf(site); return c.length ? `codes
 const codeTail = overflowed(codeOut) ? "the engine's stack overflowed (RangeError)" : !/CODES DONE/.test(codeOut) ? "no result" : "";
 gate(codesOf("metaSite").includes(GUARD_CODE) && !codeTail,
   `[0044] the Meta guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("metaSite"));
-gate(codesOf("kernelSite").includes(GUARD_CODE) && !codeTail,
-  `[0044] the kernel guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("kernelSite"));
+if (hasElasticStack) {
+  gate(codesOf("kernelSite").length === 0 && !codeTail,
+    "[ElasticStack] kernelSite proves cleanly at Chrome's stack (no error reported)", codeTail || shownCodes("kernelSite"));
+} else {
+  gate(codesOf("kernelSite").includes(GUARD_CODE) && !codeTail,
+    `[0044] the kernel guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("kernelSite"));
+}
 gate(codesOf("plain").length > 0 && !codesOf("plain").includes(GUARD_CODE) && !codeTail,
   `[0044] an ordinary error does not get ${GUARD_CODE}`, codeTail || shownCodes("plain"));
+// Elastic Stack IR evaluation + IR shadow-stack exception catch + Parser recursion guard (patch 0051).
+if (hasElasticStack) {
+  const deepEval = stripDebug((await runLean(readProbe("deep-eval-elastic.lean"), "deep-eval-elastic", CHROME)).stdout);
+  gate(/^8000$/m.test(deepEval) && !/error/i.test(deepEval) && !overflowed(deepEval),
+    "[0051/ElasticStack] non-tail #eval recursion depth 8000 succeeds at Chrome's stack",
+    overflowed(deepEval) ? "the engine's stack overflowed (RangeError)" : /^8000$/m.test(deepEval) ? "" : deepEval.slice(0, 160));
+}
+const deepCap = stripDebug((await runLean(readProbe("deep-eval-shadow-cap.lean"), "deep-eval-shadow-cap", CHROME)).stdout);
+const hasUncaughtWasmEx = /WebAssembly\.Exception|Uncaught/.test(deepCap);
+gate(deepCap.includes("the WebAssembly runtime's stack is exhausted") && /DEEP EVAL CAP SURVIVED/.test(deepCap) && !overflowed(deepCap) && !hasUncaughtWasmEx,
+  "[0051] #eval hitting the C shadow stack (depth 100k) is caught cleanly (no uncaught WebAssembly.Exception, thread survives)",
+  hasUncaughtWasmEx ? "uncaught WebAssembly.Exception escaped lean_eval_const" : overflowed(deepCap) ? "RangeError overflow"
+    : !/DEEP EVAL CAP SURVIVED/.test(deepCap) ? "no result" : "");
+const deepParen = stripDebug((await runLean(readProbe("deep-paren-unbalanced.lean"), "deep-paren-unbalanced", CHROME)).stdout);
+gate(deepParen.includes(GUARD_TEXT_META) && !overflowed(deepParen),
+  "[0051] 250 unbalanced '(' hits the Parser stack guard cleanly at Chrome's stack (no RangeError)",
+  overflowed(deepParen) ? "the engine's stack overflowed (RangeError)" : deepParen.includes(GUARD_TEXT_META) ? "" : deepParen.slice(0, 160));
 // ASYNC ELABORATION THROUGH lean_wasm_compile (patch 0037; qed64 probe-neg N6, N6b, N7). With
 // `Elab.async` on, a theorem's proof, kernel check and (when the whole command is async) linters
 // run in tasks whose messages live only in `Command.State.snapshotTasks`; the persistent shell

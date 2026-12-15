@@ -55,11 +55,17 @@ private partial def mkErrorMessage (c : InputContext) (pos : String.Pos.Raw) (st
     if let some trailing := lastTrailing stk then
       if trailing.stopPos == pos then
         pos := trailing.startPos
+  let msgStr := toString e
+  let data : MessageData :=
+    if e.unexpected.startsWith "maximum recursion depth has been reached: the WebAssembly runtime's stack is exhausted" then
+      .tagged `wasm.stackExhausted msgStr
+    else
+      msgStr
   { fileName := c.fileName
     pos := c.fileMap.toPosition pos
     endPos := c.fileMap.toPosition <$> endPos?
     keepFullRange := true
-    data := toString e }
+    data }
 where
   -- Error recovery might lead to there being some "junk" on the stack
   lastTrailing (s : SyntaxStack) : Option Substring.Raw :=
