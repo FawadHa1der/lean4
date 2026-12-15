@@ -782,6 +782,7 @@ class task_manager {
     unsigned                                      m_idle_std_workers{0};
     // Workers that left their loop during shutdown; they stay in `m_std_workers` until joined.
     unsigned                                      m_exited_std_workers{0};
+    unsigned                                      m_spawning_std_workers{0};
     unsigned                                      m_max_std_workers{0};
     unsigned                                      m_num_dedicated_workers{0};
     std::deque<lean_task_object *>                m_queues[LEAN_MAX_PRIO+1];
@@ -818,15 +819,15 @@ class task_manager {
             return;
         }
         if (prio > LEAN_MAX_PRIO) {
-            spawn_dedicated_worker(t);
+            spawn_dedicated_worker(lock, t);
             return;
         }
         if (prio > m_max_prio)
             m_max_prio = prio;
         m_queues[prio].push_back(t);
         m_queues_size++;
-        if (!m_idle_std_workers && m_std_workers.size() - m_exited_std_workers < m_max_std_workers)
-            spawn_worker();
+        if (!m_idle_std_workers && m_std_workers.size() + m_spawning_std_workers - m_exited_std_workers < m_max_std_workers)
+            spawn_worker(lock);
         else
             m_queue_cv.notify_one();
     }
@@ -853,56 +854,82 @@ class task_manager {
 
     // During shutdown too: a task that finishes then (a dedicated one, or one waiting for another) may
     // enqueue a task after every worker has exited. The destructor joins workers added meanwhile.
-    void spawn_worker() {
-        m_std_workers.emplace_back(new lthread([this]() {
-            save_stack_info(false);
-            unique_lock<mutex> lock(m_mutex);
-            m_idle_std_workers++;
-            while (true) {
-                if (m_queues_size == 0) {
-                    if (m_shutting_down) {
-                        // We're done
-                        break;
-                    }
-                    // Wait for new tasks
-                    m_queue_cv.wait(lock);
-                    continue;
-                }
-
-                // There's work to be done.
-                // If we have reached the maximum number of standard workers (because the
-                // maximum was decreased by `task_get`), wait for someone else to become
-                // idle before picking up new work.
-                // But during shutdown, we skip this throttling:
-                // because the finalizer might have called m_queue_cv.notify_all() for the last
-                // time, we don't want to get stuck behind the wait().
-                if (!m_shutting_down &&
-                    m_std_workers.size() - m_idle_std_workers >= m_max_std_workers) {
-                    m_queue_cv.wait(lock);
-                    continue;
-                }
-
-                lean_task_object * t = dequeue();
-                m_idle_std_workers--;
-                run_task(lock, t);
+    void spawn_worker(unique_lock<mutex> & lock) {
+        m_spawning_std_workers++;
+        lock.unlock();
+        std::unique_ptr<lthread> worker;
+        try {
+            worker.reset(new lthread([this]() {
+                save_stack_info(false);
+                unique_lock<mutex> lock(m_mutex);
                 m_idle_std_workers++;
-                reset_heartbeat();
-            }
-            m_idle_std_workers--;
-            m_exited_std_workers++;
-        }));
+                while (true) {
+                    if (m_queues_size == 0) {
+                        if (m_shutting_down) {
+                            // We're done
+                            break;
+                        }
+                        // Wait for new tasks
+                        m_queue_cv.wait(lock);
+                        continue;
+                    }
+
+                    // There's work to be done.
+                    // If we have reached the maximum number of standard workers (because the
+                    // maximum was decreased by `task_get`), wait for someone else to become
+                    // idle before picking up new work.
+                    // But during shutdown, we skip this throttling:
+                    // because the finalizer might have called m_queue_cv.notify_all() for the last
+                    // time, we don't want to get stuck behind the wait().
+                    if (!m_shutting_down &&
+                        m_std_workers.size() + m_spawning_std_workers - m_idle_std_workers >= m_max_std_workers) {
+                        m_queue_cv.wait(lock);
+                        continue;
+                    }
+
+                    lean_task_object * t = dequeue();
+                    m_idle_std_workers--;
+                    run_task(lock, t);
+                    m_idle_std_workers++;
+                    reset_heartbeat();
+                }
+                m_idle_std_workers--;
+                m_exited_std_workers++;
+            }));
+        } catch (...) {
+            lock.lock();
+            m_spawning_std_workers--;
+            m_dedicated_finished_cv.notify_all();
+            throw;
+        }
+        lock.lock();
+        m_std_workers.emplace_back(std::move(worker));
+        m_spawning_std_workers--;
+        if (m_shutting_down) {
+            m_queue_cv.notify_all();
+            m_dedicated_finished_cv.notify_all();
+        }
     }
 
-    void spawn_dedicated_worker(lean_task_object * t) {
+    void spawn_dedicated_worker(unique_lock<mutex> & lock, lean_task_object * t) {
         m_num_dedicated_workers++;
-        lthread([this, t]() {
-            save_stack_info(false);
-            unique_lock<mutex> lock(m_mutex);
-            run_task(lock, t);
+        lock.unlock();
+        try {
+            lthread([this, t]() {
+                save_stack_info(false);
+                unique_lock<mutex> lock(m_mutex);
+                run_task(lock, t);
+                m_num_dedicated_workers--;
+                m_dedicated_finished_cv.notify_all();
+            });
+            // `lthread` will be implicitly freed, which frees up its control resources but does not terminate the thread
+        } catch (...) {
+            lock.lock();
             m_num_dedicated_workers--;
             m_dedicated_finished_cv.notify_all();
-        });
-        // `lthread` will be implicitly freed, which frees up its control resources but does not terminate the thread
+            throw;
+        }
+        lock.lock();
     }
 
     void run_task(unique_lock<mutex> & lock, lean_task_object * t) {
@@ -1011,7 +1038,7 @@ public:
                 lock.unlock();
                 t->join();
                 lock.lock();
-            } else if (m_num_dedicated_workers > 0) {
+            } else if (m_num_dedicated_workers > 0 || m_spawning_std_workers > 0) {
                 m_dedicated_finished_cv.wait(lock);
             } else {
                 break;
@@ -1029,7 +1056,7 @@ public:
     // A `(sync := true)` continuation counts only if the thread that runs it inline is a task's.
     bool has_work() {
         unique_lock<mutex> lock(m_mutex);
-        return m_queues_size > 0 || m_std_workers.size() - m_exited_std_workers > m_idle_std_workers
+        return m_queues_size > 0 || m_std_workers.size() + m_spawning_std_workers - m_exited_std_workers > m_idle_std_workers
             || m_num_dedicated_workers > 0;
     }
 
@@ -1072,12 +1099,14 @@ public:
         // see `Task.get`
         bool in_pool = g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio <= LEAN_MAX_PRIO;
         if (g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO) {
+            lock.unlock();
             lean_panic("`Task.get` called from a `(sync := true)` task");
+            lock.lock();
         }
         if (in_pool) {
             m_max_std_workers++;
             if (m_idle_std_workers == 0)
-                spawn_worker();
+                spawn_worker(lock);
             else
                 m_queue_cv.notify_one();
         }
