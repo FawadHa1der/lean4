@@ -457,8 +457,9 @@ struct native_symbol_cache_entry {
     prim_kind m_prim = prim_kind::none;
 };
 
-// Caches native symbol lookup successes _and_ failures; we assume no native code is loaded or
-// unloaded after the interpreter is first invoked, so this can be a global cache.
+// Caches native symbol lookup successes _and_ failures. Positive entries stay valid for the
+// lifetime of the process (native code is never unloaded); negative entries are evicted when a
+// dynamic library is loaded via `reset_non_native_modules`.
 name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
 // Imported modules without native code, recorded by `runInitAttrs` and reset when a dynamic library
 // is loaded; guarded by the same mutex.
@@ -478,6 +479,12 @@ extern "C" LEAN_EXPORT obj_res lean_mark_non_native_module(b_obj_arg mod) {
 void reset_non_native_modules() {
     std::unique_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
     g_non_native_modules->clear();
+    for (auto it = g_native_symbol_cache->begin(); it != g_native_symbol_cache->end(); ) {
+        if (it->second.m_addr == nullptr)
+            it = g_native_symbol_cache->erase(it);
+        else
+            ++it;
+    }
 }
 
 class interpreter {
