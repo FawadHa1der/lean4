@@ -465,9 +465,31 @@ index 5e8e0166..f3b29134 100644
  if(CMAKE_SYSTEM_NAME STREQUAL \"Linux\")
    list(APPEND uv_defines _GNU_SOURCE _POSIX_C_SOURCE=200112)
    list(APPEND uv_libraries dl rt)
+diff --git a/src/unix/thread.c b/src/unix/thread.c
+--- a/src/unix/thread.c
++++ b/src/unix/thread.c
+@@ -895,7 +895,7 @@ void uv_key_set(uv_key_t* key, void* value) {
+     abort();
+ }
+ 
+-#if defined(_AIX) || defined(__MVS__) || defined(__PASE__)
++#if defined(_AIX) || defined(__MVS__) || defined(__PASE__) || defined(__EMSCRIPTEN__)
+ int uv__thread_setname(const char* name) {
+   return UV_ENOSYS;
+ }
+@@ -959,5 +959,9 @@ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   return 0;
+ }
++#elif defined(__EMSCRIPTEN__)
++int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
++  return UV_ENOSYS;
++}
+ #else
+ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   int r;
 "
   )
-  string(REPLACE "\n" "\\n" LIBUV_PATCH ${LIBUV_PATCH_IN})
+  file(WRITE "${CMAKE_BINARY_DIR}/libuv-emscripten.patch" "${LIBUV_PATCH_IN}")
 
   ExternalProject_Add(
     libuv
@@ -479,7 +501,7 @@ index 5e8e0166..f3b29134 100644
       -DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_TESTS=OFF -DLIBUV_BUILD_SHARED=OFF -DCMAKE_AR=${CMAKE_AR}
       -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       -DCMAKE_C_FLAGS=${LIBUV_EMSCRIPTEN_FLAGS}
-    PATCH_COMMAND git reset --hard HEAD && printf "${LIBUV_PATCH}" > patch.diff && git apply patch.diff
+    PATCH_COMMAND git reset --hard HEAD && git apply "${CMAKE_BINARY_DIR}/libuv-emscripten.patch"
     BUILD_IN_SOURCE ON
     INSTALL_COMMAND ""
   )
