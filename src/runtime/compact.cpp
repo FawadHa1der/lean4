@@ -25,7 +25,7 @@ Author: Leonardo de Moura
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
-#elif !defined(LEAN_WINDOWS)
+#elif !defined(LEAN_WINDOWS) && !defined(LEAN_EMSCRIPTEN)
 #include <link.h>
 #endif
 
@@ -100,6 +100,10 @@ LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
         if (!name) continue;
         libs.push_back({reinterpret_cast<size_t>(hdr), name});
     }
+#elif defined(LEAN_EMSCRIPTEN)
+    // Emscripten has no static `dl_iterate_phdr`; Wasm closure function pointers are
+    // table indices in the current module, so map all of them to a single base-0 entry.
+    libs.push_back({0, ""});
 #else
     // Linux: use dl_iterate_phdr
     dl_iterate_phdr([](struct dl_phdr_info * info, size_t, void * data) -> int {
