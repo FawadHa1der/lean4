@@ -101,12 +101,7 @@ COPY --from=lean-emscripten-builder /out-le /tmp/le-src
 RUN bash /tmp/le-src/scripts/bundle-dist.sh /opt/lean-emscripten \
       --emscripten-assets /emsdk/upstream/emscripten \
  && rm -rf /tmp/le-src \
- && cat > /opt/lean-emscripten/.emscripten <<'EOF'
-NODE_JS = '/emsdk/node/current/bin/node'
-LLVM_ROOT = '/emsdk/upstream/bin'
-BINARYEN_ROOT = '/opt/lean-emscripten'
-EMSCRIPTEN_ROOT = '/opt/lean-emscripten/share/emscripten'
-EOF
+ && printf "NODE_JS = '/emsdk/node/current/bin/node'\nLLVM_ROOT = '/emsdk/upstream/bin'\nBINARYEN_ROOT = '/opt/lean-emscripten'\nEMSCRIPTEN_ROOT = '/opt/lean-emscripten/share/emscripten'\n" > /opt/lean-emscripten/.emscripten \
  && mkdir -p /opt/lean-emscripten/share/emscripten/cache \
  && chmod 1777 /opt/lean-emscripten/share/emscripten/cache \
  && rm -rf /emsdk/upstream/emscripten /emsdk/.emscripten \
