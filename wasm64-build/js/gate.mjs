@@ -163,7 +163,7 @@ function runChild(args, timeoutMs, env = {}, stopWhen = null) {
       setTimeout(() => child.kill("SIGKILL"), 5000).unref();
     }, timeoutMs);
     const poll = stopWhen && setInterval(() => {
-      if (!stopped && !timedOut && stopWhen(Date.now() - lastOutput)) { stopped = true; child.kill("SIGKILL"); }
+      if (!stopped && !timedOut && stopWhen(Date.now() - lastOutput, stdout)) { stopped = true; child.kill("SIGKILL"); }
     }, 250);
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -178,7 +178,7 @@ function runChild(args, timeoutMs, env = {}, stopWhen = null) {
   });
 }
 
-async function runLean(source, label, env = {}) {
+async function runLean(source, label, env = {}, stopWhen = null) {
   const work = mkTemp("lean4-wasm64-gate-");
   fs.writeFileSync(path.join(work, "input.lean"), source);
   // Since the keepalive guard (patch 0020) and the resident transport (0031),
@@ -189,7 +189,7 @@ async function runLean(source, label, env = {}) {
   // `rfl` elaborates, the process is killed by the timeout. The CLI checks below
   // are therefore judged by OUTPUT; a timeout is reported, not failed.
   try {
-    const r = await runChild([STACK, runner, "--artifact", artifact, "--work", work, "--", "/work/input.lean"], 240_000, { ...TRACE_LEAN, ...env });
+    const r = await runChild([STACK, runner, "--artifact", artifact, "--work", work, "--", "/work/input.lean"], 240_000, { ...TRACE_LEAN, ...env }, stopWhen);
     noteMisses(label, r.stderr);
     return r;
   } finally {
@@ -240,18 +240,20 @@ for (const r of statics.results) {
 }
 const skip0039 = (label) => console.log(`note  [0039] ${label}: skipped (a runtime before 0039)`);
 
-const smoke = await runLean("#eval System.Platform.numBits\nexample : (2 + 2 : Nat) = 4 := by rfl\n", "smoke");
+const stopOn = (re, quiet = 3000) => (quietMs, out) => quietMs >= quiet && re.test(out);
+
+const smoke = await runLean("#eval System.Platform.numBits\nexample : (2 + 2 : Nat) = 4 := by rfl\n", "smoke", {}, stopOn(/^64$/m, 5000));
 // only the progress lines are set aside (and 0039's lookup trace), not every diagnostic line
 const smokeOut = smoke.stdout.replace(/\[(DEBUG:PROGRESS|symtab)\][^\n]*(?:\n|$)/g, "");
 gate(/^64$/m.test(smoke.stdout) && !/error/i.test(smokeOut),
-  "numBits=64 + rfl proof (judged by output)", smoke.timedOut ? "CLI kept alive after main, killed by the timeout (patch 0020; expected)" : `exit ${smoke.status}`);
+  "numBits=64 + rfl proof (judged by output)", smoke.timedOut ? "CLI kept alive after main, killed by the timeout (patch 0020; expected)" : smoke.stopped ? "settled cleanly (patch 0020 keepalive)" : `exit ${smoke.status}`);
 // QED64's contract: callMain reaches main only through _emscripten_proxy_main, and a stock MAIN_MODULE
 // glue returned silently when it could not resolve it. The CLI printing anything at all means main ran.
 gate(/^64$/m.test(smoke.stdout), "callMain ran main (the one-shot CLI printed #eval's 64)",
   /^64$/m.test(smoke.stdout) ? "" : "no output: main never ran (is _emscripten_proxy_main exported and callMain's entry function bound?)");
 
-const bad = await runLean("example : (1 + 1 : Nat) = 3 := by rfl\n", "bad");
-gate(/input\.lean:1:\d+: error|"severity":\s*"error"/.test(bad.stdout), "false proof reports a positioned error (judged by output)", bad.timedOut ? "CLI kept alive, killed by the timeout (expected)" : `exit ${bad.status}`);
+const bad = await runLean("example : (1 + 1 : Nat) = 3 := by rfl\n", "bad", {}, stopOn(/input\.lean:1:\d+: error|"severity":\s*"error"/, 5000));
+gate(/input\.lean:1:\d+: error|"severity":\s*"error"/.test(bad.stdout), "false proof reports a positioned error (judged by output)", bad.timedOut ? "CLI kept alive, killed by the timeout (expected)" : bad.stopped ? "settled cleanly (patch 0020 keepalive)" : `exit ${bad.status}`);
 
 // The parse defect lives in the PERSISTENT path (lean_wasm_compile); the
 // one-shot CLI has always reported parse errors. Drive the persistent probe
@@ -310,17 +312,17 @@ const legacySrc = "import Lean\n" + ["is-module.lean", "private-default.lean", "
 // runtime traces every lookup that found nothing plus those that found the probe's names.
 const SYMTAB_HITS = ["l_Lean_versionString", "l_Lean_Meta_simpExtension", "l_Lean_Name_append"];
 const legacy = await runLean(legacySrc + "\n" + readProbe("symtab.lean"), "legacy",
-  { LEAN_WASM_SYMTAB_TRACE: `miss:;hit:${SYMTAB_HITS.join(",")}` });
+  { LEAN_WASM_SYMTAB_TRACE: `miss:;hit:${SYMTAB_HITS.join(",")}` }, stopOn(/^SYMTAB G6 parts=\d+ ms=\d+$/m));
 const legacyOut = stripDebug(legacy.stdout);
 gate(/isModule=false/.test(legacyOut) && !/isModule=true/.test(legacyOut), "legacy file: env.header.isModule = false",
-  legacy.timedOut ? "CLI kept alive (expected)" : `exit ${legacy.status}`);
+  legacy.timedOut ? "CLI kept alive (expected)" : legacy.stopped ? "settled cleanly" : `exit ${legacy.status}`);
 gate(/plainDef/.test(legacyOut) && !/_private/.test(legacyOut), "legacy file: plain `def` is not private by default");
 gate(!/error/i.test(legacyOut), "legacy file: @[server_rpc_method] / attribute [tactic] / @[app_unexpander] on plain defs accepted",
   /error/i.test(legacyOut) ? legacyOut.split("\n").find((l) => /error/i.test(l))?.slice(0, 160) : "");
-const moduleFile = await runLean(readProbe("module-file.lean"), "module", { LEAN_WASM_SYMTAB_TRACE: "miss:" });
+const moduleFile = await runLean(readProbe("module-file.lean"), "module", { LEAN_WASM_SYMTAB_TRACE: "miss:" }, stopOn(/isModule=true/));
 const moduleOut = stripDebug(moduleFile.stdout);
 gate(/isModule=true/.test(moduleOut) && !/error/i.test(moduleOut), "`module` file: env.header.isModule = true",
-  moduleFile.timedOut ? "CLI kept alive (expected)" : `exit ${moduleFile.status}`);
+  moduleFile.timedOut ? "CLI kept alive (expected)" : moduleFile.stopped ? "settled cleanly" : `exit ${moduleFile.status}`);
 
 // THE NATIVE-SYMBOL TABLE AT WORK (0039), from the two runs above: every lookup that found nothing,
 // and the hits on probes/symtab.lean's names, traced on stderr.
@@ -366,7 +368,7 @@ if (is0039) {
 // Run twice: the DEFAULT (no parking — qed64 L9) as served, and with parking
 // enabled (LEAN_WASM_PARKED_DEDICATED=8) so the opt-in path stays verified.
 const stormRun = async (env, tag) => {
-  const r = await runLean(readProbe("task-storm.lean"), "storm", { QED64_COUNT_PTHREADS: "1", ...env });
+  const r = await runLean(readProbe("task-storm.lean"), "storm", { QED64_COUNT_PTHREADS: "1", ...env }, stopOn(/LEAKED-STDERR bytes=\d+/));
   const out = stripDebug(r.stdout);
   const ok = /STORM OK dedicated=(\d+) checksum=(\d+)/.exec(out);
   const created = /\[pthreads\] created=(\d+)/.exec(out);
@@ -451,24 +453,25 @@ const overflowed = (out) => /Maximum call stack size exceeded|too much recursion
 const GUARD_TEXT_META = "maximum recursion depth has been reached: the WebAssembly runtime's stack is exhausted (a browser gives it far less stack than native Lean has; raising maxRecDepth does not help, and the same code may succeed natively)";
 const GUARD_TEXT_KERNEL = "the WebAssembly engine's stack is exhausted: this proof recurses deeper than a browser allows (the same proof may check natively)";
 const GUARD_REWORDED = "not 0036's exact words: consumers match them, so a reword needs a matching QED64 change and a release-notes line (PATCHES.md 0036)";
-const deepMeta = stripDebug((await runLean(readProbe("deep-recursion.lean"), "deep", CHROME)).stdout);
+const deepMeta = stripDebug((await runLean(readProbe("deep-recursion.lean"), "deep", CHROME, stopOn(/DEEP SURVIVED/))).stdout);
 gate(deepMeta.includes(GUARD_TEXT_META) && /DEEP SURVIVED/.test(deepMeta) && !overflowed(deepMeta),
   "deep recursion at Chrome's stack (Meta): 0036's message in full, the thread survives",
   overflowed(deepMeta) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepMeta) ? "no result" : deepMeta.includes(GUARD_TEXT_META) ? "" : GUARD_REWORDED);
-const deepKernel = stripDebug((await runLean(readProbe("deep-recursion-kernel.lean"), "deep-kernel", CHROME)).stdout);
 if (hasElasticStack) {
+  const deepKernel = stripDebug((await runLean(readProbe("deep-recursion-kernel-elastic.lean"), "deep-kernel-elastic", CHROME, stopOn(/DEEP SURVIVED/))).stdout);
   gate(!/error/i.test(deepKernel) && /DEEP SURVIVED/.test(deepKernel) && !overflowed(deepKernel),
-    "[ElasticStack] deep recursion at Chrome's stack (kernel Fin 320): proves cleanly without exhausting the engine stack",
+    "[ElasticStack] deep recursion at Chrome's stack (kernel Fin 600): proves cleanly without exhausting the engine stack",
     overflowed(deepKernel) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepKernel) ? "no result"
       : /error/i.test(deepKernel) ? deepKernel.split("\n").find((l) => /error/i.test(l))?.slice(0, 160) : "proved cleanly");
   gate(Buffer.from(wasmBytes).includes(Buffer.from(GUARD_TEXT_KERNEL, "utf8")),
     "[ElasticStack] 0036's kernel guard message remains embedded in lean.wasm (fallback + consumer phrase pin)");
 } else {
+  const deepKernel = stripDebug((await runLean(readProbe("deep-recursion-kernel.lean"), "deep-kernel", CHROME, stopOn(/DEEP SURVIVED/))).stdout);
   gate(deepKernel.includes(GUARD_TEXT_KERNEL) && /DEEP SURVIVED/.test(deepKernel) && !overflowed(deepKernel),
     "deep recursion at Chrome's stack (kernel): 0036's message in full, the thread survives",
     overflowed(deepKernel) ? "the engine's stack overflowed (RangeError)" : !/DEEP SURVIVED/.test(deepKernel) ? "no result" : deepKernel.includes(GUARD_TEXT_KERNEL) ? "" : GUARD_REWORDED);
 }
-const deepRoomy = stripDebug((await runLean(readProbe("deep-recursion.lean"), "deep-roomy")).stdout);
+const deepRoomy = stripDebug((await runLean(readProbe("deep-recursion.lean"), "deep-roomy", {}, stopOn(/DEEP SURVIVED/))).stdout);
 gate(/DEEP SURVIVED/.test(deepRoomy) && !/error/i.test(deepRoomy),
   "the same Meta proof at the default stack still checks (the probe does not cost valid proofs)",
   /error/i.test(deepRoomy) ? deepRoomy.split("\n").find((l) => /error/i.test(l))?.slice(0, 160) : "");
@@ -477,7 +480,7 @@ gate(/DEEP SURVIVED/.test(deepRoomy) && !/error/i.test(deepRoomy),
 // Decide, InteractiveDiagnostic), so this run is what catches a typo in one copy. It reads the code
 // msgToInteractiveDiagnostic builds, as the server sends it; an ordinary error must not get it.
 const GUARD_CODE = "wasm.stackExhausted";
-const codeRun = await runLean(readProbe("stack-guard-code.lean"), "stack-guard-code", CHROME);
+const codeRun = await runLean(readProbe(hasElasticStack ? "stack-guard-code-elastic.lean" : "stack-guard-code.lean"), "stack-guard-code", CHROME, stopOn(/CODES DONE/));
 const codeOut = stripDebug(codeRun.stdout);
 const codesOf = (site) => [...codeOut.matchAll(new RegExp(`^LSP CODE ${site} (\\S+)$`, "gm"))].map((m) => m[1]);
 const shownCodes = (site) => { const c = codesOf(site); return c.length ? `codes: ${c.join(", ")}` : "no error reported"; };
@@ -486,7 +489,9 @@ gate(codesOf("metaSite").includes(GUARD_CODE) && !codeTail,
   `[0044] the Meta guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("metaSite"));
 if (hasElasticStack) {
   gate(codesOf("kernelSite").length === 0 && !codeTail,
-    "[ElasticStack] kernelSite proves cleanly at Chrome's stack (no error reported)", codeTail || shownCodes("kernelSite"));
+    "[ElasticStack] kernelSite (Fin 600) proves cleanly at Chrome's stack (no error reported)", codeTail || shownCodes("kernelSite"));
+  gate(codesOf("parserSite").includes(GUARD_CODE) && !codeTail,
+    `[0051] the Parser guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("parserSite"));
 } else {
   gate(codesOf("kernelSite").includes(GUARD_CODE) && !codeTail,
     `[0044] the kernel guard's error has the LSP code ${GUARD_CODE}`, codeTail || shownCodes("kernelSite"));
@@ -495,18 +500,18 @@ gate(codesOf("plain").length > 0 && !codesOf("plain").includes(GUARD_CODE) && !c
   `[0044] an ordinary error does not get ${GUARD_CODE}`, codeTail || shownCodes("plain"));
 // Elastic Stack IR evaluation + IR shadow-stack exception catch + Parser recursion guard (patch 0051).
 if (hasElasticStack) {
-  const deepEval = stripDebug((await runLean(readProbe("deep-eval-elastic.lean"), "deep-eval-elastic", CHROME)).stdout);
+  const deepEval = stripDebug((await runLean(readProbe("deep-eval-elastic.lean"), "deep-eval-elastic", CHROME, stopOn(/^8000$/m))).stdout);
   gate(/^8000$/m.test(deepEval) && !/error/i.test(deepEval) && !overflowed(deepEval),
     "[0051/ElasticStack] non-tail #eval recursion depth 8000 succeeds at Chrome's stack",
     overflowed(deepEval) ? "the engine's stack overflowed (RangeError)" : /^8000$/m.test(deepEval) ? "" : deepEval.slice(0, 160));
 }
-const deepCap = stripDebug((await runLean(readProbe("deep-eval-shadow-cap.lean"), "deep-eval-shadow-cap", CHROME)).stdout);
+const deepCap = stripDebug((await runLean(readProbe("deep-eval-shadow-cap.lean"), "deep-eval-shadow-cap", CHROME, stopOn(/DEEP EVAL CAP SURVIVED/))).stdout);
 const hasUncaughtWasmEx = /WebAssembly\.Exception|Uncaught/.test(deepCap);
 gate(deepCap.includes("the WebAssembly runtime's stack is exhausted") && /DEEP EVAL CAP SURVIVED/.test(deepCap) && !overflowed(deepCap) && !hasUncaughtWasmEx,
   "[0051] #eval hitting the C shadow stack (depth 100k) is caught cleanly (no uncaught WebAssembly.Exception, thread survives)",
   hasUncaughtWasmEx ? "uncaught WebAssembly.Exception escaped lean_eval_const" : overflowed(deepCap) ? "RangeError overflow"
     : !/DEEP EVAL CAP SURVIVED/.test(deepCap) ? "no result" : "");
-const deepParen = stripDebug((await runLean(readProbe("deep-paren-unbalanced.lean"), "deep-paren-unbalanced", CHROME)).stdout);
+const deepParen = stripDebug((await runLean(readProbe("deep-paren-unbalanced.lean"), "deep-paren-unbalanced", CHROME, stopOn(/the WebAssembly runtime's stack is exhausted/))).stdout);
 gate(deepParen.includes(GUARD_TEXT_META) && !overflowed(deepParen),
   "[0051] 250 unbalanced '(' hits the Parser stack guard cleanly at Chrome's stack (no RangeError)",
   overflowed(deepParen) ? "the engine's stack overflowed (RangeError)" : deepParen.includes(GUARD_TEXT_META) ? "" : deepParen.slice(0, 160));
