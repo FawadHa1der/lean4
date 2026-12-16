@@ -1864,3 +1864,83 @@ the old core. In a build dir from this patch on, `native/stage1` is the bootstra
 stage0's core: read `native/stage2` (`native/NATIVE-STAGE`). A kernel-only fix under `src/Init`,
 `src/Std`, `src/Lean`, `src/lake` or `stage0` now changes native stage1 and so the core's bytes: it
 needs native64's two passes and a Mathlib rebuild (RELEASE-PIPELINE.md, "A kernel-only fix").
+
+## 0051 — toolchain: lean-emscripten 7.0.3 (Profile A Elastic Stack), IR stack_space_exception catch, Lean.Parser stack guard, and v4.37.0 Emscripten fixes (4da0c71f68)
+
+**Why.** Three goals landed together on the Lean `v4.37.0` import:
+- Replace upstream Python Emscripten and Binaryen `wasm-opt` in the toolchain container with the pure
+  Lean 4 compiler driver (`FawadHa1der/lean-emscripten` @ `8574357feb44dce92d509d46b5352b6830e242d1`,
+  built on `leanprover/lean4:v4.37.0` over `emscripten/emsdk:7.0.3`), enabling Profile A: Tier-1
+  tail-call / stack-frame optimizations (`-mtail-call`, `--wasm-opt-tail-call`,
+  `--wasm-opt-shrink-frames`) plus Surgical Elastic Stack (`--wasm-opt-elastic-stack`,
+  `--wasm-opt-elastic-stack-filter="*lean::type_checker::*,*lean::ir::interpreter::*"`,
+  `--wasm-opt-elastic-stack-max-depth=64`).
+- Eliminate the remaining browser worker-death recursion vectors:
+  1. Under Elastic Stack, extreme `#eval` recursion (`#eval deep 100000`) hits the 8 MiB Emscripten C
+     shadow stack and throws C++ `lean::stack_space_exception` (a `throwable`, not a `lean::exception`),
+     which previously escaped `ir_interpreter.cpp` as an uncaught `WebAssembly.Exception`.
+  2. Deep unbalanced parentheses (`180+` / `250` raw `(`) recursed through `Lean.Parser`'s indirect
+     closure table (`lean_apply_2`) without hitting `Core.checkSystem`, overflowing Chrome's ~0.68 MiB
+     pthread JS/Wasm stack on every build.
+- Adapt upstream Lean `v4.37.0` to Emscripten wasm64: `Environment.setIsModule` for `ImportedConsts`,
+  vendored `libuv v1.53.0` (`pthread_setname_np`/`pthread_getname_np` declared by musl headers under
+  `_GNU_SOURCE` but absent from Emscripten `libc-mt.a`), and `src/runtime/io.cpp` `lean_io_rename_if_new`
+  (Linux-only `<linux/fs.h>` / `SYS_renameat2` guarded with an Emscripten `lstat` + `rename` fallback).
+
+**What.**
+- `docker-wasm64/Dockerfile`: multi-stage build compiling `lean-emscripten` from source on Lean
+  `v4.37.0`, building host `libuv v1.53.0` for native stage0/1/2 (Ubuntu 24.04's `libuv1-dev` is
+  1.48.0, lacking `UV_ENOEXEC`), preserving the `$checkMailbox` keepalive patch (`0020`), verifying
+  upstream `emscripten#28402` (`0049`) in Emscripten 7.0.3, bundling `/opt/lean-emscripten`, and
+  removing upstream `/emsdk/upstream/emscripten` and all Binaryen `wasm-*` tools. Image tag:
+  `qed64-toolchain:lean-emscripten-7.0.3`.
+- `src/CMakeLists.txt`: adds Profile A link flags (`-mtail-call` + `--wasm-opt-*` Elastic Stack flags)
+  for Emscripten builds, patches vendored `libuv v1.53.0` `src/unix/thread.c` to return `UV_ENOSYS`
+  on `__EMSCRIPTEN__`, and writes `libuv-emscripten.patch` with `file(WRITE ...)` so CMake list
+  splitting never strips C semicolons.
+- `src/library/ir_interpreter.cpp`: widens `catch (exception & ex)` to `catch (throwable & ex)` plus
+  `catch (std::bad_alloc const &)` in `init_fn`, `lean_eval_main`, and `lean_eval_const`, converting
+  `stack_space_exception` into a clean Lean evaluation error instead of an uncaught Wasm exception.
+- `src/Lean/Parser/Basic.lean`, `src/Lean/Parser/Module.lean`, `src/runtime/stackinfo.cpp`: adds a
+  lightweight private `checkWasmParserStack` guard (using `wasm.stackExhausted` and the 0036 phrase)
+  in `prattParser` and parser backtracking short-circuits, keeping exported module symbols unchanged
+  from upstream `v4.37.0`.
+- `src/Lean/Environment.lean`: updates `setIsModule` for `v4.37.0`'s `ImportedConsts` layout.
+- `src/runtime/io.cpp`: guards `<linux/fs.h>`/`<sys/syscall.h>` against `LEAN_EMSCRIPTEN` and adds
+  an Emscripten `lean_io_rename_if_new` implementation.
+- `wasm64-build/check-eh-funclets.sh`: supports LLVM 24's `-win-eh-prepare-cleanups=false` flag.
+- `wasm64-build/js/gate.mjs`: detects Elastic Stack builds via the linear `Fin 600` kernel probe
+  (`deep-recursion-kernel-elastic.lean` and `stack-guard-code-elastic.lean`), asserts `wasm.stackExhausted`
+  on both Meta `Fin 40` and Parser `250` unbalanced `(`, verifies `#eval deep 8000` prints `8000`,
+  and verifies `#eval deep 100000` terminates cleanly with zero uncaught `WebAssembly.Exception` and a
+  surviving worker thread.
+
+**Measured** (import build `wasm64-lean-kernel-build-v4.37.0`, commit `4da0c71f68b22ac83eeac054c515850914ed298c`,
+on `qed64-toolchain:lean-emscripten-7.0.3` / `linux/x86_64`):
+- `lean.wasm`: `115,718,898` B (`110.36 MiB`, buildId `wasm64-6f18dd381cee78a1`); `lean.js`: `149,323` B;
+  V8 `WebAssembly.Module` compile `580.8 ms`; 80 exports, 68 imports, 1 defined memory.
+- Elastic Stack link stats: `instrumented 98/184136 functions (spillMemIdx=1, depthIsoDirect=132,
+  depthIsoIndirect=4, validated=true)`.
+- `gen-exports.py --check`: `148,365` native-symbol table entries (`fnv 8be3e3fac72ea818`), 25 JS
+  contract exports; `check-link.py`: 0 undefined symbols, 0 signature-mismatch stubs, all 18
+  `lean_apply_*` out of line; `check-eh-funclets.sh`: 120/120 C++ TUs + libc++/libc++abi/libunwind
+  identical (`0` differ), all 3 LLVM 24 controls differ.
+- `native64 stage2`: `13,273` core facets and `2,658` generated C files byte-identical between the
+  wasm build and native stage2 (`0` differ, `0` non-4.37.0 headers); `core-exports.py compare` vs
+  `official-v4.37.0.tsv`: `2,650` modules on both sides, `6` differ (`6` allowed, `0` disallowed);
+  stamp `qed64-4da0c71f68b2-stage2-646ef873d06a1092`.
+- Release gate (`import-release.sh gate v4.37.0`): `92 ok, 0 FAIL` (`GATE PASSED` in `5m 04s`),
+  including `[0049]` 1024 MiB cap (`25 spawns, 0 NULL`, symtab intact `148365`), `[ElasticStack]`
+  `Fin 600` proved cleanly at Chrome's `0.68 MiB` stack, `[0051]` parser `250` unbalanced `(`
+  guarded with `wasm.stackExhausted`, `#eval deep 8000` -> `8000`, `#eval deep 100000` caught
+  cleanly with surviving thread, `[0050]` stage2 equations, and `[R10]` `init.snap` (`350,055,813` B
+  loaded in `298 ms`).
+
+**For consumers.** New Lean minor (`4.37.0`), new runtime (`wasm64-6f18dd381cee78a1`), new Emscripten
+7.0.3 glue (`lean-emscripten 7.0.3`, which natively chunks >1 GiB NODEFS transfers via
+`NODEFS.doChunkedIO` while remaining compatible with QED64's `hardenNodefs`), and stage2 core +
+Mathlib `v4.37.0` packs. Adopt the whole release together and rebake all snapshots (`init`, `mathlib`,
+`full`). Deep kernel `decide +kernel` proofs (`Fin 600`) and deep `#eval` recursion (`depth 8000`)
+now succeed cleanly on browser stacks, while extreme `#eval` (`100000`) and unbalanced deep `(`
+(`250`) return clean Lean error diagnostics with zero worker deaths.
+
