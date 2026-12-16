@@ -35,10 +35,11 @@ const USAGE = "usage: olean-imports.mjs (--audit <olean tree> | --entries <olean
  * `data`, constNames and entries (`Array (Name × Array _)`, each inner array
  * of `count` boxed scalars) are filled in too; without it they are box 0.
  * (QED64 tests/unit/import-lane.test.ts makeOlean, as JavaScript.) */
-function makeOlean(imports, data) {
+function makeOlean(imports, data, version = 2) {
   const BASE = 0x2000_0000_0000n;
   const chunks = [];
-  let offset = 96;
+  const dataOff = version >= 3 ? 96 : 88;
+  let offset = dataOff + 8;
   const push = (b) => {
     const at = BigInt(offset);
     const padded = Buffer.alloc(Math.ceil(b.length / 8) * 8);
@@ -90,11 +91,17 @@ function makeOlean(imports, data) {
       push(Buffer.concat([objectHeader(24, 2, 0), u64(leanName(ext), leanArray(Array.from({ length: count }, () => BOX0)))]))));
   }
   const rootObject = push(Buffer.concat([objectHeader(49, 5, 0), u64(array, constNames, BOX0, BOX0, extEntries, 1n)]));
-  const header = Buffer.alloc(96);
+  const header = Buffer.alloc(dataOff + 8);
   header.write("olean", 0, "latin1");
-  header.writeUInt8(2, 5);
+  header.writeUInt8(version, 5);
   header.write("4.99.0", 7, "latin1");
   header.writeBigUInt64LE(BASE, 80);
+  if (version >= 3) {
+    header.writeBigUInt64LE(BigInt(offset - dataOff), 88);
+    header.writeBigUInt64LE(rootObject, 96);
+    const trailer = Buffer.alloc(8); // 0 closures, 0 libs
+    return Buffer.concat([header, ...chunks, trailer]);
+  }
   header.writeBigUInt64LE(rootObject, 88);
   return Buffer.concat([header, ...chunks]);
 }
@@ -141,6 +148,24 @@ test("reads names, flags and numeric components from a compacted region", () => 
   ]);
   assert.deepEqual(oleanImports(bytes), ["Archive.2024.Q1", "Init", "Init.Data.List.Basic", "Mathlib.Tactic.Ring"]);
   assert.deepEqual(oleanImports(makeOlean([])), []);
+});
+
+test("reads v3/v4 (Lean 4.37+) compacted regions with data_size at [88,96) and root at [96,104)", () => {
+  for (const version of [3, 4]) {
+    const bytes = makeOlean([
+      { module: "Init.Data.List.Basic", isExported: true },
+      { module: "Mathlib.Tactic.Ring", importAll: true },
+      { module: "Archive.2024.Q1", isMeta: true },
+    ], DATA, version);
+    assert.equal(bytes.readUInt8(5), version);
+    assert.deepEqual(oleanImportEntries(bytes), [
+      { module: "Init.Data.List.Basic", importAll: false, isExported: true, isMeta: false },
+      { module: "Mathlib.Tactic.Ring", importAll: true, isExported: false, isMeta: false },
+      { module: "Archive.2024.Q1", importAll: false, isExported: false, isMeta: true },
+    ]);
+    assert.deepEqual(oleanImports(bytes), ["Archive.2024.Q1", "Init.Data.List.Basic", "Mathlib.Tactic.Ring"]);
+    assert.deepEqual(oleanExtEntryCounts(bytes), COUNTS);
+  }
 });
 
 test("de-duplicates; returns null for bytes it does not understand", () => {
