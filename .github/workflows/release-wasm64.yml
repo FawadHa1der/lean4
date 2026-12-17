@@ -252,9 +252,11 @@ jobs:
           fi
           RELEASE_ID="$(jq -r '.id' "${REL_DIR}/release.json")"
           RELEASE_DIGEST="$(jq -r '.digest' "${REL_DIR}/release.json")"
-          echo "release_dir=${REL_DIR}" >> "$GITHUB_OUTPUT"
-          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
-          echo "release_digest=${RELEASE_DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_dir=${REL_DIR}"
+            echo "release_id=${RELEASE_ID}"
+            echo "release_digest=${RELEASE_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
           echo "Staged ${RELEASE_ID} (${RELEASE_DIGEST}) at ${REL_DIR}"
 
       - name: Record release, tag, upload and SHA-256-verify GitHub Release
