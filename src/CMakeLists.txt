@@ -8,7 +8,7 @@ endif()
 include(ExternalProject)
 project(LEAN CXX C)
 set(LEAN_VERSION_MAJOR 4)
-set(LEAN_VERSION_MINOR 36)
+set(LEAN_VERSION_MINOR 37)
 set(LEAN_VERSION_PATCH 0)
 set(LEAN_VERSION_IS_RELEASE 1 CACHE STRING "") # This number is 1 in the release revision, and 0 otherwise.
 set(LEAN_SPECIAL_VERSION_DESC "" CACHE STRING "Additional version description like 'nightly-2018-03-11'")
@@ -219,7 +219,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     # must reach every compile: -pthread (atomics/TLS) and the EH mode. Flags
     # that only shape the final JS/wasm output live in EMSCRIPTEN_LINK_SETTINGS
     # so that link-only experiments keep the ccache'd objects valid.
-    set(EMSCRIPTEN_SETTINGS "-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -pthread")
+    set(EMSCRIPTEN_SETTINGS "-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -pthread -mtail-call")
     # the funclet guard recompiles every C++ translation unit with its exact command
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -231,7 +231,10 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     # -sDEFAULT_TO_CXX=1: the wasm executables link through leanc, i.e. emcc, not em++, and emcc
     # ignores -lstdc++. Since emsdk 6.0.6 (emscripten#27469) emcc links libc++ and libc++abi only
     # as em++ or with DEFAULT_TO_CXX, so without it the `lean` link misses the C++ runtime.
-    set(EMSCRIPTEN_LINK_SETTINGS "-sALLOW_MEMORY_GROWTH=1 -sINCOMING_MODULE_JS_API=print,printErr,setStatus,locateFile,mainScriptUrlOrBlob,INITIAL_MEMORY,wasmMemory,noInitialRun,preRun,onRuntimeInitialized,onAbort,onExit,arguments,ENV -sMALLOC=mimalloc -sDEFAULT_TO_CXX=1")
+    # Tier-1 stack-budget and link-safety passes (lean-emscripten): local coloring, Wasm tail calls
+    # with shadow-stack SP hoisting, explicit out-of-line lean_apply_* frames, fail-closed signature
+    # mismatch detection, and throwing C++ operator new under mimalloc.
+    set(EMSCRIPTEN_LINK_SETTINGS "-sALLOW_MEMORY_GROWTH=1 -sINCOMING_MODULE_JS_API=print,printErr,setStatus,locateFile,mainScriptUrlOrBlob,INITIAL_MEMORY,wasmMemory,noInitialRun,preRun,onRuntimeInitialized,onAbort,onExit,arguments,ENV -sMALLOC=mimalloc -sDEFAULT_TO_CXX=1 -sWASM_LOCAL_COLORING=1 -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1 -sWASM_NO_INLINE_FUNCS=lean_apply_1,lean_apply_2,lean_apply_3,lean_apply_4,lean_apply_5,lean_apply_6,lean_apply_7,lean_apply_8,lean_apply_9,lean_apply_10,lean_apply_11,lean_apply_12,lean_apply_13,lean_apply_14,lean_apply_15,lean_apply_16,lean_apply_m,lean_apply_n -sERROR_ON_SIGNATURE_MISMATCH=1 -sMIMALLOC_NEW_THROWS=1")
 
   # EMSCRIPTEN_DEBUG: Enable readable function names and assertions for debugging
   # This makes the WASM larger and slower but shows actual function names in stack traces
@@ -462,21 +465,43 @@ index 5e8e0166..f3b29134 100644
  if(CMAKE_SYSTEM_NAME STREQUAL \"Linux\")
    list(APPEND uv_defines _GNU_SOURCE _POSIX_C_SOURCE=200112)
    list(APPEND uv_libraries dl rt)
+diff --git a/src/unix/thread.c b/src/unix/thread.c
+--- a/src/unix/thread.c
++++ b/src/unix/thread.c
+@@ -895,7 +895,7 @@ void uv_key_set(uv_key_t* key, void* value) {
+     abort();
+ }
+ 
+-#if defined(_AIX) || defined(__MVS__) || defined(__PASE__)
++#if defined(_AIX) || defined(__MVS__) || defined(__PASE__) || defined(__EMSCRIPTEN__)
+ int uv__thread_setname(const char* name) {
+   return UV_ENOSYS;
+ }
+@@ -959,5 +959,9 @@ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   return 0;
+ }
++#elif defined(__EMSCRIPTEN__)
++int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
++  return UV_ENOSYS;
++}
+ #else
+ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   int r;
 "
   )
-  string(REPLACE "\n" "\\n" LIBUV_PATCH ${LIBUV_PATCH_IN})
+  file(WRITE "${CMAKE_BINARY_DIR}/libuv-emscripten.patch" "${LIBUV_PATCH_IN}")
 
   ExternalProject_Add(
     libuv
     PREFIX libuv
     GIT_REPOSITORY https://github.com/libuv/libuv
     # Sync version with flake.nix
-    GIT_TAG v1.48.0
+    GIT_TAG v1.53.0
     CMAKE_ARGS
       -DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_TESTS=OFF -DLIBUV_BUILD_SHARED=OFF -DCMAKE_AR=${CMAKE_AR}
       -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       -DCMAKE_C_FLAGS=${LIBUV_EMSCRIPTEN_FLAGS}
-    PATCH_COMMAND git reset --hard HEAD && printf "${LIBUV_PATCH}" > patch.diff && git apply patch.diff
+    PATCH_COMMAND git reset --hard HEAD && git apply "${CMAKE_BINARY_DIR}/libuv-emscripten.patch"
     BUILD_IN_SOURCE ON
     INSTALL_COMMAND ""
   )
@@ -688,6 +713,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
   string(APPEND INIT_SHARED_LINKER_FLAGS " -Wl,-soname=libInit_shared.so")
   string(APPEND LEANSHARED_1_LINKER_FLAGS " -Wl,-soname=libleanshared_1.so")
   string(APPEND LEANSHARED_2_LINKER_FLAGS " -Wl,-soname=libleanshared_2.so")
+  string(APPEND LEANSHARED_3_LINKER_FLAGS " -Wl,-soname=libleanshared_3.so")
   string(APPEND LEANSHARED_LINKER_FLAGS " -Wl,-soname=libleanshared.so")
   string(
     APPEND LAKESHARED_LINKER_FLAGS
@@ -699,6 +725,7 @@ elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")
   string(APPEND INIT_SHARED_LINKER_FLAGS " -install_name @rpath/libInit_shared.dylib")
   string(APPEND LEANSHARED_1_LINKER_FLAGS " -install_name @rpath/libleanshared_1.dylib")
   string(APPEND LEANSHARED_2_LINKER_FLAGS " -install_name @rpath/libleanshared_2.dylib")
+  string(APPEND LEANSHARED_3_LINKER_FLAGS " -install_name @rpath/libleanshared_3.dylib")
   string(APPEND LEANSHARED_LINKER_FLAGS " -install_name @rpath/libleanshared.dylib")
   string(
     APPEND LAKESHARED_LINKER_FLAGS
@@ -737,7 +764,7 @@ endif()
 # are already loaded) and probably fail unless we set up LD_LIBRARY_PATH.
 if(CMAKE_SYSTEM_NAME MATCHES "Windows")
   # import libraries created by the stdlib.make targets
-  string(APPEND LEANC_SHARED_LINKER_FLAGS " -lInit_shared -lleanshared_2 -lleanshared_1 -lleanshared")
+  string(APPEND LEANC_SHARED_LINKER_FLAGS " -lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared")
 elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")
   # The second flag is necessary to even *load* dylibs without resolved symbols, as can happen
   # if a Lake `extern_lib` depends on a symbols defined by the Lean library but is loaded even
@@ -1061,6 +1088,15 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   # executable that links leancpp has no table, and the reference from
   # library/wasm_symtab.cpp to its data is undefined there.
   set(LEAN_WASM_SYMTAB "${LIB}/temp/lean_wasm_symtab.c")
+  # Profile A surgical Elastic Linear Stack (lean-emscripten): protects the direct-call C++
+  # kernel type checker and IR interpreter on the main `lean` executable alone (other wasm
+  # binaries do not link these symbols and would fail the glob-drift guard).
+  option(LEAN_ELASTIC_STACK "Enable lean-emscripten surgical Elastic Linear Stack on kernel/IR interpreter" ON)
+  if(LEAN_ELASTIC_STACK)
+    set(LEAN_WASM_ELASTIC_FLAGS "-sELASTIC_STACK=1 '-sELASTIC_STACK_ONLY=*lean::type_checker::*,*lean::ir::interpreter::*' -sELASTIC_STACK_SEGMENT_DEPTH=64 -sELASTIC_STACK_MAX_BYTES=67108864 -sELASTIC_STACK_STATS=1 -sELASTIC_STACK_INTRINSICS=1")
+  else()
+    set(LEAN_WASM_ELASTIC_FLAGS "")
+  endif()
 endif()
 
 # Build the compiler using the bootstrapped C sources for stage0, and use
@@ -1114,6 +1150,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     leanshared
     ALL
     DEPENDS Init_shared leancpp
+    COMMAND touch ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libleanshared_3${CMAKE_SHARED_LIBRARY_SUFFIX}
     COMMAND touch ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libleanshared_2${CMAKE_SHARED_LIBRARY_SUFFIX}
     COMMAND touch ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libleanshared_1${CMAKE_SHARED_LIBRARY_SUFFIX}
     COMMAND touch ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libleanshared${CMAKE_SHARED_LIBRARY_SUFFIX}
@@ -1143,7 +1180,7 @@ else()
     VERBATIM
   )
 
-  string(APPEND CMAKE_DYN_EXE_LINKER_FLAGS " -lInit_shared -lleanshared_2 -lleanshared_1 -lleanshared")
+  string(APPEND CMAKE_DYN_EXE_LINKER_FLAGS " -lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared")
 
   # NOTE: `mimalloc_paranoid` in front of `leanrt` and no `leanshared` to replace default allocator
   set(
@@ -1212,7 +1249,7 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     PREFIX nanoda
     EXCLUDE_FROM_ALL ON
     GIT_REPOSITORY https://github.com/ammkrn/nanoda_lib
-    GIT_TAG 4c544ed4099c8227f07d5de77ad1e69fb0740a27
+    GIT_TAG 8de7e0c4ed3052745a7f8725164efd9e76d84c56
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ${CARGO_BUILD_ENV} cargo build --release --locked
     BUILD_IN_SOURCE ON
@@ -1230,7 +1267,7 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     PREFIX con-leche
     EXCLUDE_FROM_ALL ON
     GIT_REPOSITORY https://github.com/leanprover/con-leche
-    GIT_TAG b46cb0e6138d975e657857526839a3c7d8a1df20
+    GIT_TAG b39985264357084714510fb740b6bb1bd41d1e67
     CONFIGURE_COMMAND ""
     BUILD_COMMAND lake build con-leche
     BUILD_IN_SOURCE ON
@@ -1247,7 +1284,7 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
       PREFIX lean-beam-native
       EXCLUDE_FROM_ALL ON
       GIT_REPOSITORY https://github.com/leanprover/lean-beam
-      GIT_TAG 10c7238efd7915bba2a7cca951c32b8485b8fa2e
+      GIT_TAG af3ebb9e7a45ce788762ce1739c5bd0ec165c647
       CONFIGURE_COMMAND ""
       BUILD_COMMAND ${CMAKE_COMMAND}
         -DLEAN_PREFIX=${CMAKE_BINARY_DIR}
@@ -1268,7 +1305,7 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     PREFIX con-ron
     EXCLUDE_FROM_ALL ON
     GIT_REPOSITORY https://github.com/leanprover/con-ron
-    GIT_TAG cb54c9a4e5f604a678b0230f96b8358b9fd73c82
+    GIT_TAG 45af676e734c2abdf6d3178f86bdf945b701b963
     GIT_SUBMODULES ""
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ${CARGO_BUILD_ENV} cargo build --release --locked

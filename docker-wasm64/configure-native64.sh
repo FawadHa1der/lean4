@@ -17,7 +17,7 @@ cmake -S /lean-src -B /lean-native -G 'Unix Makefiles' \
   -DSTAGE1_USE_GITHASH=OFF \
   -DCHECK_OLEAN_VERSION=OFF \
   -DSTAGE1_LEAN_PLATFORM_TARGET=wasm64-unknown-emscripten \
-  -DSTAGE1_LEANC_CC=/emsdk/upstream/emscripten/emcc \
+  -DSTAGE1_LEANC_CC=/opt/lean-emscripten/bin/emcc \
   -DUSE_GMP=OFF -DSTAGE0_USE_GMP=OFF -DUSE_MIMALLOC=OFF \
   -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
   -DSTAGE0_CMAKE_C_COMPILER=/usr/bin/gcc -DSTAGE0_CMAKE_CXX_COMPILER=/usr/bin/g++

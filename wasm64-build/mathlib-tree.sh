@@ -33,7 +33,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${1:?usage: mathlib-tree.sh <tag>}"
 BD="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build-$TAG}"
-IMG=qed64-toolchain:emsdk-7.0.0-0049
+IMG=qed64-toolchain:lean-emscripten-7.0.3
 MATHLIB_URL="${MATHLIB_URL:-https://github.com/leanprover-community/mathlib4}"
 MATHLIB_REV="${MATHLIB_REV:-$TAG}"
 # Before any git or python3: /usr/bin/git and /usr/bin/python3 are xcrun shims,
@@ -144,12 +144,24 @@ PY
 # either say Lean $TAG). A run that named /native/stage1 finds no `lean` and fails loudly.
 # $1 runs in the container; LAKE_THREADS (default THREADS) is its LEAN_NUM_THREADS, which bounds both
 # lean's own threads and Lake's concurrent jobs.
+DOCKER_USER_ARGS=()
+if [ "$(uname -s)" = "Linux" ]; then
+  DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home)
+fi
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_USER_ARGS+=(-v "${SSL_CERT_FILE}:/etc/ssl/certs/ca-certificates.crt:ro"
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+    -e NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt)
+fi
 run() {
   docker run --rm \
+    "${DOCKER_USER_ARGS[@]}" \
     -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=${LAKE_THREADS:-$THREADS}" -e "LEAN_GITHASH=$LAKE_GITHASH" \
     -e "PATH=/native/stage2/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -v "$NATIVE/stage2":/native/stage2:ro -v "$W":/work -w /work/mathlib4 \
-    "$IMG" bash -lc "export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; $1"
+    "$IMG" bash -lc "mkdir -p \"\${HOME:-/tmp}\"; export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; $1"
 }
 # `lake build $2` at THREADS threads, its output also in a log per attempt under lake-logs/ (label $1).
 # The Docker VM kills a lean compile that runs it out of memory: Lake prints "Lean exited with code 137"

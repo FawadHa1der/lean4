@@ -42,7 +42,7 @@ USAGE="usage: native64.sh <tag> stage1|stage2"
 TAG="${1:?$USAGE}"; PASS="${2:?$USAGE}"
 case "$PASS" in stage1|stage2) ;; *) echo "native64: $USAGE" >&2; exit 2;; esac
 BD="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build-$TAG}"
-IMG=qed64-toolchain:emsdk-7.0.0-0049
+IMG=qed64-toolchain:lean-emscripten-7.0.3
 JOBS="${JOBS:-10}"
 V="${TAG#v}"
 die() { echo "native64: $*" >&2; exit 1; }
@@ -53,19 +53,27 @@ fi
 SRC_PATHS=(src stage0 docker-wasm64 CMakeLists.txt CMakePresets.json wasm64-build/gen-exports.py)
 SRC="$BD/native-src"; OUT="$BD/native"
 PAIR=(python3 -I "$REPO/wasm64-build/core-pairing.py")
-IDENTITY=(-DLEAN_PLATFORM_TARGET=wasm64-unknown-emscripten -DUSE_GITHASH=OFF -DLEANC_CC=/emsdk/upstream/emscripten/emcc)
+IDENTITY=(-DLEAN_PLATFORM_TARGET=wasm64-unknown-emscripten -DUSE_GITHASH=OFF -DLEANC_CC=/opt/lean-emscripten/bin/emcc)
+
+DOCKER_USER_ARGS=()
+if [ "$(uname -s)" = "Linux" ]; then
+  DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home -e CCACHE_DIR=/ccache)
+fi
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_USER_ARGS+=(-v "${SSL_CERT_FILE}:/etc/ssl/certs/ca-certificates.crt:ro"
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt)
+fi
 
 run() {
   docker run --rm \
+    "${DOCKER_USER_ARGS[@]}" \
     -e LEAN_CC=/usr/bin/gcc \
     -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -v "$SRC":/lean-src -v "$OUT":/lean-native -v "$BD/ccache-native":/root/.ccache \
-    "$IMG" bash -c "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; $1"
+    -v "$SRC":/lean-src -v "$OUT":/lean-native -v "$BD/ccache-native":/ccache -v "$BD/ccache-native":/root/.ccache \
+    "$IMG" bash -c "mkdir -p \"\${HOME:-/tmp}\"; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; $1"
 }
-# PATH is reset INSIDE the container: the image's entrypoint prepends
-# /emsdk/upstream/emscripten (overriding -e PATH), where `cmake` is a DIRECTORY,
-# and GNU make 4.3 then fails the native-only copy-leantar/copy-cadical steps
-# with "cmake: Permission denied".
 
 checkout() {
   if [ -d "$SRC" ]; then
@@ -105,7 +113,11 @@ stage1_pass() {
   docker info >/dev/null 2>&1 || die "Docker is not running (open -a Docker)"
   # One recipe: $IMG is the image of HEAD's docker-wasm64, built here (the first step of a build since
   # 0050; build.sh builds it again, a cache hit) from sources that are COMMIT's
-  docker build -t "$IMG" "$REPO/docker-wasm64"
+  DOCKER_BUILD_ARGS=()
+  if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+    DOCKER_BUILD_ARGS+=(--secret "id=extra_ca,src=${SSL_CERT_FILE}")
+  fi
+  docker build "${DOCKER_BUILD_ARGS[@]}" -t "$IMG" "$REPO/docker-wasm64"
   mkdir -p "$OUT" "$BD/ccache-native"
   # a stage1 rebuild unpairs whatever the stage2 pass checked
   rm -f "$OUT/STAGE1-COMMIT" "$OUT/NATIVE-COMMIT" "$OUT/NATIVE-STAGE"

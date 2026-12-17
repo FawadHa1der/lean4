@@ -165,7 +165,12 @@ static constexpr unsigned g_native_probe_every = 16;
 LEAN_THREAD_VALUE(unsigned, g_native_probe_tick, 0);
 static bool native_stack_ok() {
     if (++g_native_probe_tick % g_native_probe_every != 0) return true;
-    return engine_stack_has_headroom();
+    if (!engine_stack_has_headroom()) {
+        // Re-probe on the next check so backtracking branches cannot skip 15 frames past low headroom.
+        g_native_probe_tick--;
+        return false;
+    }
+    return true;
 }
 }
 #else
@@ -178,5 +183,12 @@ static bool native_stack_ok() { return true; }
 /* `Lean.Core.nativeStackOk` (Core.checkSystem): false when the stack the code really runs on is
    nearly exhausted, so the elaborator reports an error while it can still unwind. */
 extern "C" LEAN_EXPORT uint8_t lean_wasm_native_stack_ok() {
+    return lean::native_stack_ok();
+}
+
+/* `Lean.Parser.parserNativeStackOk`: false when the Wasm engine's stack is nearly exhausted while
+   parsing deeply nested syntax (e.g. unbalanced parentheses). Takes a borrowed argument so Lean's
+   optimizer does not hoist or CSE the check out of recursive parser loops. */
+extern "C" LEAN_EXPORT uint8_t lean_wasm_parser_stack_ok(b_lean_obj_arg) {
     return lean::native_stack_ok();
 }

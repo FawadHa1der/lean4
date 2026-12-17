@@ -216,6 +216,20 @@ def mergeOrElseErrors (s : ParserState) (error1 : Error) (iniPos : String.Pos.Ra
     else s
   | other => other
 
+@[extern "lean_wasm_parser_stack_ok"]
+private opaque parserNativeStackOk (pos : @& Nat) : Bool
+
+private def wasmStackExhaustedMsg : String :=
+  "maximum recursion depth has been reached: the WebAssembly runtime's stack is exhausted \
+    (a browser gives it far less stack than native Lean has; raising maxRecDepth does not help, \
+    and the same code may succeed natively)"
+
+private def isWasmStackExhaustedError (e : Error) : Bool :=
+  e.unexpected == wasmStackExhaustedMsg
+
+private def hasWasmStackExhaustedError (s : ParserState) : Bool :=
+  s.errorMsg.any isWasmStackExhaustedError
+
 -- When `p` in `p <|> q` parses exactly one antiquotation, ...
 inductive OrElseOnAntiquotBehavior where
   | acceptLhs    -- return it
@@ -229,7 +243,9 @@ def orelseFnCore (p q : ParserFn) (antiquotBehavior := OrElseOnAntiquotBehavior.
   let mut s  := p c s
   match s.errorMsg with
   | some errorMsg =>
-    if s.pos == iniPos then
+    if isWasmStackExhaustedError errorMsg then
+      s
+    else if s.pos == iniPos then
       mergeOrElseErrors (q c (s.restore iniSz iniPos)) errorMsg iniPos true
     else
       s
@@ -327,13 +343,15 @@ def recoverFn (p : ParserFn) (recover : RecoveryContext → ParserFn) : ParserFn
   let iniSz := s.stxStack.size
   let s := p c s
   if let some msg := s.errorMsg then
-    let s' := recover ⟨iniPos, iniSz⟩ c {s with errorMsg := none}
-    if s'.hasError then s
-    else {s with
-      pos := s'.pos,
-      errorMsg := none,
-      stxStack := s'.stxStack,
-      recoveredErrors := s.recoveredErrors.push (s'.pos, s'.stxStack, msg) }
+    if isWasmStackExhaustedError msg then s
+    else
+      let s' := recover ⟨iniPos, iniSz⟩ c {s with errorMsg := none}
+      if s'.hasError then s
+      else {s with
+        pos := s'.pos,
+        errorMsg := none,
+        stxStack := s'.stxStack,
+        recoveredErrors := s.recoveredErrors.push (s'.pos, s'.stxStack, msg) }
   else s
 
 
@@ -364,7 +382,7 @@ def optionalFn (p : ParserFn) : ParserFn := fun c s =>
   let iniSz  := s.stackSize
   let iniPos := s.pos
   let s      := p c s
-  let s      := if s.hasError && s.pos == iniPos then s.restore iniSz iniPos else s
+  let s      := if s.hasError && s.pos == iniPos && !hasWasmStackExhaustedError s then s.restore iniSz iniPos else s
   s.mkNode nullKind iniSz
 
 @[noinline] def optionalInfo (p : ParserInfo) : ParserInfo := {
@@ -413,7 +431,7 @@ partial def manyAux (p : ParserFn) : ParserFn := fun c s => Id.run do
   let iniPos := s.pos
   let mut s  := p c s
   if s.hasError then
-    return if iniPos == s.pos then s.restore iniSz iniPos else s
+    return if iniPos == s.pos && !hasWasmStackExhaustedError s then s.restore iniSz iniPos else s
   if iniPos == s.pos then
     return s.mkUnexpectedError "invalid 'many' parser combinator application, parser did not consume anything"
   if s.stackSize > iniSz + 1 then
@@ -443,7 +461,7 @@ private partial def sepByFnAux (p : ParserFn) (sep : ParserFn) (allowTrailingSep
     let pos := s.pos
     let mut s := p c s
     if s.hasError then
-      if s.pos > pos then
+      if s.pos > pos || hasWasmStackExhaustedError s then
         return s.mkNode nullKind iniSz
       else if pOpt then
         s := s.restore sz pos
@@ -1457,8 +1475,11 @@ def longestMatchFnAux (left? : Option Syntax) (startSize startLhsPrec : Nat) (st
     match ps with
     | []    => fun _ s => longestMatchMkResult startSize s
     | p::ps => fun c s =>
-      let (s, prevPrio) := longestMatchStep left? startSize startLhsPrec startPos prevPrio p.2 p.1.fn c s
-      parse prevPrio ps c s
+      if hasWasmStackExhaustedError s then
+        longestMatchMkResult startSize s
+      else
+        let (s, prevPrio) := longestMatchStep left? startSize startLhsPrec startPos prevPrio p.2 p.1.fn c s
+        parse prevPrio ps c s
   parse prevPrio ps
 
 def longestMatchFn (left? : Option Syntax) : List (Parser × Nat) → ParserFn
@@ -1993,7 +2014,7 @@ partial def trailingLoop (tables : PrattParsingTables) (c : ParserContext) (s : 
   if s.hasError then
     -- Discard non-consuming parse errors and break the trailing loop instead, restoring `left`.
     -- This is necessary for fallback parsers like `app` that pretend to be always applicable.
-    return if s.pos == iniPos then s.restore (iniSz - 1) iniPos |>.pushSyntax left else s
+    return if s.pos == iniPos && !hasWasmStackExhaustedError s then s.restore (iniSz - 1) iniPos |>.pushSyntax left else s
   trailingLoop tables c s
 
 /--
@@ -2018,11 +2039,14 @@ partial def trailingLoop (tables : PrattParsingTables) (c : ParserContext) (s : 
   It should not be added to the regular leading parsers because it would heavily
   overlap with antiquotation parsers nested inside them. -/
 def prattParser (kind : Name) (tables : PrattParsingTables) (behavior : LeadingIdentBehavior) (antiquotParser : ParserFn) : ParserFn := fun c s =>
-  let s := leadingParser kind tables behavior antiquotParser c s
-  if s.hasError then
-    s
+  if !parserNativeStackOk s.pos.byteIdx then
+    s.mkUnexpectedError wasmStackExhaustedMsg
   else
-    trailingLoop tables c s
+    let s := leadingParser kind tables behavior antiquotParser c s
+    if s.hasError then
+      s
+    else
+      trailingLoop tables c s
 
 def fieldIdxFn : ParserFn := fun c s =>
   let initStackSz := s.stackSize

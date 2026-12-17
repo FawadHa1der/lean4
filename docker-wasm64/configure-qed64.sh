@@ -22,10 +22,10 @@ set -eu
 }
 cmake /lean4 --preset release -B /build \
   -DCMAKE_C_COMPILER_WORKS=1 \
-  -DCMAKE_TOOLCHAIN_FILE=/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake \
+  -DCMAKE_TOOLCHAIN_FILE=/opt/lean-emscripten/cmake/Modules/Platform/Emscripten.cmake \
   -DCMAKE_C_FLAGS=-m64 \
   -DCMAKE_CXX_FLAGS=-m64 \
-  -DCMAKE_AR=/emsdk/upstream/emscripten/emar \
+  -DCMAKE_AR=/opt/lean-emscripten/bin/emar \
   -DSTAGE1_PREV_STAGE=/lean-native/stage1 \
   -DSTAGE0_CMAKE_EXECUTABLE_SUFFIX= \
   -DUSE_GMP=OFF \

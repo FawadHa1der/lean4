@@ -18,7 +18,8 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${QED64_BUILD_DIR:-$REPO/../wasm64-lean-kernel-build}"
-IMG=qed64-toolchain:emsdk-7.0.0-0049
+IMG=qed64-toolchain:lean-emscripten-7.0.3
+JOBS="${JOBS:-12}"
 NATIVE_DIR="$BUILD_DIR/native"
 # what this build is of: written at the end only if the sources were clean at the
 # start and the end, unchanged between the two commits, and the binary embeds that
@@ -50,32 +51,52 @@ NS1_ID="$(python3 -I "$REPO/wasm64-build/core-pairing.py" toolchain-id "$NATIVE_
 if [ -d "$BUILD_DIR/build/stage1/lib/lean" ] && [ "$(sed -n 2p "$BUILD_DIR/PREV-STAGE" 2>/dev/null)" != "$NS1_ID" ]; then
   echo "build.sh: $BUILD_DIR/build/stage1's core was compiled by $( [ -f "$BUILD_DIR/PREV-STAGE" ] && echo "another native stage1 ($(sed -n 1p "$BUILD_DIR/PREV-STAGE" | cut -c1-10))" || echo "stage0 (a build dir from before 0050)"), and Lake would replay it: use a fresh QED64_BUILD_DIR (or remove build/stage1/lib there: Lake's outputs and traces live under it); nothing touched" >&2; exit 1
 fi
-mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache"
+mkdir -p "$BUILD_DIR/build" "$BUILD_DIR/ccache" "$BUILD_DIR/em-cache"
 printf '%s\n%s\n' "${NS1_COMMIT:-unrecorded}" "$NS1_ID" > "$BUILD_DIR/PREV-STAGE"
 echo "=== [1/5] docker image ==="
-docker build -t "$IMG" "$REPO/docker-wasm64"
+DOCKER_BUILD_ARGS=()
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_BUILD_ARGS+=(--secret "id=extra_ca,src=${SSL_CERT_FILE}")
+fi
+docker build "${DOCKER_BUILD_ARGS[@]}" -t "$IMG" "$REPO/docker-wasm64"
+DOCKER_USER_ARGS=()
+if [ "$(uname -s)" = "Linux" ]; then
+  DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home -e CCACHE_DIR=/ccache)
+fi
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "${SSL_CERT_FILE}" ]; then
+  DOCKER_USER_ARGS+=(-v "${SSL_CERT_FILE}:/etc/ssl/certs/ca-certificates.crt:ro"
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt)
+fi
 run() {
   docker run --rm \
+    "${DOCKER_USER_ARGS[@]}" \
     -v "$REPO":/lean4 \
     -v "$BUILD_DIR/build":/build \
+    -v "$BUILD_DIR/ccache":/ccache \
     -v "$BUILD_DIR/ccache":/root/.ccache \
+    -v "$BUILD_DIR/em-cache":/em-cache \
     -v "$NATIVE_DIR":/lean-native:ro \
+    -e EM_CACHE=/em-cache \
     -e EM_COMPILER_WRAPPER=ccache \
-    "$IMG" bash -lc "git config --global --add safe.directory /lean4 && $1"
+    -e EMCC_CORES="$JOBS" \
+    -e JOBS="$JOBS" \
+    "$IMG" bash -lc "mkdir -p \"\${HOME:-/tmp}\" && git config --global --add safe.directory /lean4 && $1"
 }
 echo "=== [2/5] configure (outer) ==="
 run "/lean4/docker-wasm64/configure-qed64.sh"
 echo "=== [3/5] stage1-configure (its previous stage: native64's stage1, /lean-native/stage1) ==="
-run "make -C /build stage1-configure -j12"
+run "make -C /build stage1-configure -j$JOBS"
 echo "=== [4/5] stage1 libraries ==="
 # the first step that rewrites the artifact (lib/lean, then bin): its old identity and gate
 # stop describing it here — not before, so a failed configure keeps a good build's records
 rm -f "$BUILD_DIR/GATE-PASSED" "$BUILD_DIR/BUILT-COMMIT"
-run "make -C /build/stage1 libuv leanrt leanrt_initial-exec leancpp leanshell kernel library -j12"
+run "make -C /build/stage1 libuv leanrt leanrt_initial-exec leancpp leanshell kernel library -j$JOBS"
 # The stdlib compile (.lean -> lib/temp/*.c and the archives) must precede the
 # table and export scan (4b): without it the generator reads the PREVIOUS
 # build's C and archives.
-run "make -C /build/stage1 make_stdlib -j12"
+run "make -C /build/stage1 make_stdlib -j$JOBS"
 echo "=== [4b/5] the native-symbol table and the export list, from the compiled C ==="
 # Patch 0039. lib/temp/lean_wasm_symtab.c: every name the IR interpreter may resolve, linked into
 # `lean` (its manifest beside it), selected from the archives the link uses and cross-checked
@@ -93,7 +114,7 @@ python3 "$REPO/wasm64-build/gen-exports.py" "$STAGE1_TEMP" "$REPO/src" \
   --archives "$STAGE1_LIBS/libInit.a" "$STAGE1_LIBS/libStd.a" "$STAGE1_LIBS/libLean.a" --nm "${QED64_NM:-auto}"
 echo "=== [5/5] final lean link ==="
 # the make output is kept: the link check (B3) reads it
-run "make -C /build/stage1 leaninitialize lean -j12" 2>&1 | tee "$BUILD_DIR/make-lean.log"
+run "make -C /build/stage1 leaninitialize lean -j$JOBS" 2>&1 | tee "$BUILD_DIR/make-lean.log"
 ls -la "$BUILD_DIR/build/stage1/bin/" | grep -E "lean\.(js|wasm)"
 # B3 (patch 0039): no table entry may be bound to wasm-ld's signature-mismatch stub or left
 # undefined, and the link's other undefined symbols are compared with the allowlist. The symbol

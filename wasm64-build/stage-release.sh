@@ -69,8 +69,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 JS="$REPO/wasm64-build/js"
 LINE=qed64-wasm64
-IMG=qed64-toolchain:emsdk-7.0.0-0049
-BASE_IMG=emscripten/emsdk:7.0.0
+IMG=qed64-toolchain:lean-emscripten-7.0.3
+BASE_IMG=emscripten/emsdk:7.0.3
 if ! git --version >/dev/null 2>&1 && [ -d /Library/Developer/CommandLineTools ]; then
   export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 fi
@@ -621,15 +621,19 @@ if [ ! -s "$REL/native64/native64.tar.gz" ] || [ "$(cat "$OUT/$ID.native64.stamp
   # share and all of lib/lean (the static archives are native aarch64; the shipped leanc
   # defaults to emcc, so a native link needs LEAN_CC=gcc). Then a smoke, one command per
   # line so set -e sees each: unpack fresh, run lean, elaborate a file against its own Init.
-  docker run --rm -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  DOCKER_USER_ARGS=()
+  if [ "$(uname -s)" = "Linux" ]; then
+    DOCKER_USER_ARGS=(-u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home)
+  fi
+  docker run --rm "${DOCKER_USER_ARGS[@]}" -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -v "$K/native/$NS":/n:ro -v "$REL/native64":/o "$IMG" bash -c "
       set -euo pipefail; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       cd /n && tar --sort=name --mtime=@$MTIME --owner=0 --group=0 --numeric-owner --format=gnu \
         -cf - bin include share lib/lean | gzip -n -9 > /o/native64.tar.gz.partial
-      mkdir /t && tar -xzf /o/native64.tar.gz.partial -C /t
+      mkdir -p /tmp/t && tar -xzf /o/native64.tar.gz.partial -C /tmp/t
       printf 'theorem two : 1 + 1 = 2 := rfl\n#eval Lean.versionString\n' > /tmp/x.lean
-      /t/bin/lean --version
-      /t/bin/lean /tmp/x.lean
+      /tmp/t/bin/lean --version
+      /tmp/t/bin/lean /tmp/x.lean
       mv /o/native64.tar.gz.partial /o/native64.tar.gz"
   printf '%s' "$STAMP" > "$OUT/$ID.native64.stamp"
 else
@@ -638,6 +642,12 @@ fi
 NBYTES="$(size_of "$REL/native64/native64.tar.gz")"
 [ "$NBYTES" -lt 2000000000 ] || die "native64.tar.gz is $NBYTES bytes: a GitHub release asset must stay under 2 GiB"
 say "native64.tar.gz: $NBYTES bytes"
+IMG_ARCH="$(docker image inspect "$IMG" --format '{{.Architecture}}' 2>/dev/null || uname -m)"
+case "$IMG_ARCH" in
+  arm64|aarch64) NATIVE_ARCH="aarch64" ;;
+  amd64|x86_64) NATIVE_ARCH="x86_64" ;;
+  *) NATIVE_ARCH="$IMG_ARCH" ;;
+esac
 
 # ---------- lists ----------
 rm -rf "$REL/lists"; mkdir -p "$REL/lists"
@@ -667,7 +677,7 @@ fs.writeFileSync(config, JSON.stringify({
   packs: JSON.parse(fs.readFileSync(packSet, "utf8")).packs.map(({ id, compiler, mathlib, copiedFrom }) => ({ id, compiler,
     ...(mathlib ? { mathlib: { ...mathlib, tag: "$TAG" } } : {}),
     ...(copiedFrom ? { note: "transport copied from served bytes, not re-packed" } : {}) })),
-  native64: { commit: "$NATIVE", os: "linux", arch: "aarch64", tar: "native64/native64.tar.gz" },
+  native64: { commit: "$NATIVE", os: "linux", arch: "$NATIVE_ARCH", tar: "native64/native64.tar.gz" },
   docker: { tag: "$IMG", recipeCommit: "$RECIPE", imageId: "$IMAGE_ID", base: "$BASE" },
   mathlib: { commit: "$MATHLIB", tag: "$TAG" },
   modules,

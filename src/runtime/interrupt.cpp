@@ -18,7 +18,7 @@ namespace lean {
 LEAN_THREAD_VALUE(size_t, g_max_heartbeat, 0);
 LEAN_THREAD_VALUE(size_t, g_heartbeat, 0);
 
-extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat(lean_obj_arg /* unit */) {
+extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat(obj_arg) {
 #ifdef LEAN_DEFAULT_MAX_HEARTBEAT
     return lean_box(LEAN_DEFAULT_MAX_HEARTBEAT);
 #else
@@ -63,8 +63,15 @@ LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
    within `maxRecDepth` during elaboration is not rejected by the kernel. */
 static constexpr size_t g_kernel_rec_depth_factor = 16;
 
+/* Scales `max` by `g_kernel_rec_depth_factor`; a limit too large to scale is as good as unlimited. */
+static size_t kernel_rec_depth_limit(size_t max) {
+    if (max > std::numeric_limits<size_t>::max() / g_kernel_rec_depth_factor)
+        return 0;
+    return max * g_kernel_rec_depth_factor;
+}
+
 LEAN_EXPORT scope_max_rec_depth::scope_max_rec_depth(size_t max) :
-    m_max(g_max_rec_depth, max), m_curr(g_rec_depth, 0) {}
+    m_max(g_max_rec_depth, kernel_rec_depth_limit(max)), m_curr(g_rec_depth, 0) {}
 
 #if defined(LEAN_EMSCRIPTEN)
 /* On WebAssembly the engine's stack (500 KiB in a Chrome Worker) runs out long before the depth
@@ -78,7 +85,7 @@ LEAN_THREAD_VALUE(size_t, g_engine_probe_depth, 0);
 
 LEAN_EXPORT scope_rec_depth::scope_rec_depth() {
     g_rec_depth++;
-    if (g_max_rec_depth > 0 && g_rec_depth > g_max_rec_depth * g_kernel_rec_depth_factor) {
+    if (g_max_rec_depth > 0 && g_rec_depth > g_max_rec_depth) {
         g_rec_depth--;
         throw stack_space_exception("type checker");
     }
