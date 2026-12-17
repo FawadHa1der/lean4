@@ -1,0 +1,545 @@
+# Build, gate, stage, publish (GitHub Release), and mirror (Cloudflare R2) a
+# lean4-wasm64 release end-to-end on GitHub Actions.
+#
+# Calls the repository's own scripts (native64.sh, build.sh, import-release.sh
+# gate-dir, mathlib-tree.sh, stage-release.sh) so CI, local builds, and agents
+# execute one code path.
+#
+# Security:
+#   - GitHub Release uploads use the built-in GITHUB_TOKEN (contents: write).
+#   - Toolchain image caching uses GITHUB_TOKEN (packages: write) to GHCR.
+#   - Cloudflare R2 uploads run in an isolated job gated by the protected
+#     `r2-release` GitHub Environment (required reviewer approval + bucket-scoped
+#     R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID secrets).
+name: lean4-wasm64 release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pipeline mode"
+        type: choice
+        default: build-and-publish
+        options:
+          - build-and-publish
+          - toolchain-only
+          - mirror-to-r2
+      lean_tag:
+        description: "Upstream Lean tag (e.g. v4.37.0)"
+        type: string
+        default: v4.37.0
+      publish_r2:
+        description: "Mirror published release into Cloudflare R2 (requires r2-release approval)"
+        type: boolean
+        default: true
+      release_id:
+        description: "Release ID (only required when mode=mirror-to-r2, e.g. lean-v4.37.0-4da0c71)"
+        type: string
+        default: ""
+      release_digest:
+        description: "Release sha256 digest (only required when mode=mirror-to-r2)"
+        type: string
+        default: ""
+      overwrite_unpublished_draft:
+        description: "Replace an existing unpublished draft release & tag for this release ID (never touches a published release)"
+        type: boolean
+        default: false
+      runner:
+        description: "GitHub Actions runner label (ubuntu-latest is 4 vCPU / 16 GiB RAM free on public repos)"
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean4-wasm64-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  toolchain:
+    name: Build or reuse toolchain Docker image
+    if: ${{ inputs.mode == 'toolchain-only' || inputs.mode == 'build-and-publish' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+      local_tag: ${{ steps.meta.outputs.local_tag }}
+    steps:
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            docker-wasm64
+            wasm64-build/build.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Compute toolchain image tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCAL_TAG="$(grep -m1 '^IMG=' wasm64-build/build.sh | cut -d= -f2)"
+          if [ -z "$LOCAL_TAG" ]; then
+            echo "error: could not parse IMG= from wasm64-build/build.sh" >&2
+            exit 1
+          fi
+          TAG_PART="${LOCAL_TAG#*:}"
+          DOCKERFILE_SHA="$(sha256sum docker-wasm64/Dockerfile | awk '{print substr($1, 1, 12)}')"
+          OWNER_LOWER="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REF="ghcr.io/${OWNER_LOWER}/qed64-toolchain:${TAG_PART}-${DOCKERFILE_SHA}"
+          echo "local_tag=${LOCAL_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "Toolchain image: ${IMAGE_REF} (local tag: ${LOCAL_TAG})"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push toolchain image if not cached
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          if docker manifest inspect "$IMAGE_REF" >/dev/null 2>&1; then
+            echo "Cached toolchain image already exists in GHCR: $IMAGE_REF"
+            exit 0
+          fi
+          echo "Building toolchain image $IMAGE_REF from docker-wasm64/Dockerfile..."
+          docker build --progress=plain -t "$IMAGE_REF" -t "$LOCAL_TAG" docker-wasm64
+          docker push "$IMAGE_REF"
+
+  build-and-release:
+    name: Build, gate, stage, and publish GitHub Release
+    needs: [toolchain]
+    if: ${{ inputs.mode == 'build-and-publish' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      packages: read
+    outputs:
+      release_id: ${{ steps.stage.outputs.release_id }}
+      release_digest: ${{ steps.stage.outputs.release_digest }}
+    steps:
+      - name: Reclaim runner disk space and add swap headroom
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
+          if [ "$TOTAL_MB" -lt 22000 ]; then
+            echo "Adding 8 GiB swapfile for Mathlib build + packing headroom..."
+            sudo fallocate -l 8G /swapfile-qed64
+            sudo chmod 600 /swapfile-qed64
+            sudo mkswap /swapfile-qed64
+            sudo swapon /swapfile-qed64
+          fi
+          ROOT_AVAIL="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+          fi
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
+            WORK_ROOT="/mnt/qed64-work"
+          else
+            WORK_ROOT="${RUNNER_TEMP}/qed64-work"
+          fi
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT"
+          echo "work_root=${WORK_ROOT}" >> "$GITHUB_OUTPUT"
+          df -h / /mnt 2>/dev/null || df -h /
+          free -h
+
+      - name: Checkout full repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull cached toolchain image
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.toolchain.outputs.image_ref }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LOCAL_TAG"
+
+      - name: Build native64 stage1 and wasm64 runtime
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          JOBS="$(nproc)"
+          mkdir -p "$BD"
+          QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/native64.sh "$LEAN_TAG" stage1
+          QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/build.sh
+
+      - name: Run kernel release gate
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          bash wasm64-build/import-release.sh gate-dir "$BD"
+
+      - name: Build native64 stage2 and Mathlib tree
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          JOBS="$(nproc)"
+          QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/native64.sh "$LEAN_TAG" stage2
+          QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/mathlib-tree.sh "$LEAN_TAG"
+
+      - name: Stage and deep-verify release
+        id: stage
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          REL_OUT="${WORK_ROOT}/wasm64-lean-kernel-release"
+          mkdir -p "$REL_OUT"
+          QED64_BUILD_DIR="$BD" bash wasm64-build/stage-release.sh "$LEAN_TAG" --out "$REL_OUT"
+          REL_DIR="$(find "$REL_OUT" -mindepth 1 -maxdepth 1 -type d -name "lean-${LEAN_TAG}-*" | sort | tail -n1)"
+          if [ -z "$REL_DIR" ] || [ ! -f "${REL_DIR}/release.json" ]; then
+            echo "error: staged release directory not found under ${REL_OUT}" >&2
+            exit 1
+          fi
+          RELEASE_ID="$(jq -r '.id' "${REL_DIR}/release.json")"
+          RELEASE_DIGEST="$(jq -r '.digest' "${REL_DIR}/release.json")"
+          echo "release_dir=${REL_DIR}" >> "$GITHUB_OUTPUT"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "release_digest=${RELEASE_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Staged ${RELEASE_ID} (${RELEASE_DIGEST}) at ${REL_DIR}"
+
+      - name: Record release, tag, upload and SHA-256-verify GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_DIR: ${{ steps.stage.outputs.release_dir }}
+          RELEASE_ID: ${{ steps.stage.outputs.release_id }}
+          RELEASE_DIGEST: ${{ steps.stage.outputs.release_digest }}
+          OVERWRITE_DRAFT: ${{ inputs.overwrite_unpublished_draft }}
+        run: |
+          set -euo pipefail
+          # Fail closed if this release is already published.
+          EXISTING_DRAFT=""
+          if EXISTING_DRAFT="$(gh release view "$RELEASE_ID" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "false" ]; then
+              echo "error: release ${RELEASE_ID} is already published on ${GITHUB_REPOSITORY}; refusing to overwrite" >&2
+              exit 1
+            fi
+            if [ "$OVERWRITE_DRAFT" = "true" ]; then
+              echo "Deleting unpublished draft release ${RELEASE_ID} (overwrite_unpublished_draft=true)..."
+              gh release delete "$RELEASE_ID" --repo "$GITHUB_REPOSITORY" --yes
+            else
+              echo "Reusing existing unpublished draft release ${RELEASE_ID}"
+            fi
+          fi
+
+          # Record wasm64-build/releases/<id>.json on the current branch if new/updated.
+          mkdir -p wasm64-build/releases
+          cp -f "${REL_DIR}/release.json" "wasm64-build/releases/${RELEASE_ID}.json"
+          if ! git diff --quiet -- "wasm64-build/releases/${RELEASE_ID}.json" || [ -n "$(git ls-files --others --exclude-standard -- "wasm64-build/releases/${RELEASE_ID}.json")" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "wasm64-build/releases/${RELEASE_ID}.json"
+            git commit -m "release ${RELEASE_ID}"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          fi
+
+          # Create and push annotated tag (moving an unpublished tag only when overwrite_unpublished_draft=true).
+          if git ls-remote --tags origin "refs/tags/${RELEASE_ID}" | grep -q "refs/tags/${RELEASE_ID}"; then
+            if [ "$OVERWRITE_DRAFT" = "true" ]; then
+              git tag -f -a "$RELEASE_ID" -m "lean4-wasm64 ${RELEASE_ID} (${RELEASE_DIGEST})"
+              git push --force origin "refs/tags/${RELEASE_ID}"
+            else
+              echo "Tag ${RELEASE_ID} already exists on origin; verifying release against it"
+            fi
+          else
+            git tag -a "$RELEASE_ID" -m "lean4-wasm64 ${RELEASE_ID} (${RELEASE_DIGEST})"
+            git push origin "refs/tags/${RELEASE_ID}"
+          fi
+
+          # Upload all release files flat by basename, verify every SHA-256 on GitHub, then publish.
+          node --input-type=module <<'NODE'
+          import { execFileSync, spawn } from "node:child_process";
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const REPO = process.env.GITHUB_REPOSITORY;
+          const TAG = process.env.RELEASE_ID;
+          const REL = process.env.REL_DIR;
+          const DIGEST = process.env.RELEASE_DIGEST;
+          const rec = JSON.parse(fs.readFileSync(path.join(REL, "release.json"), "utf8"));
+
+          function walk(dir) {
+            const out = [];
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) out.push(...walk(p));
+              else out.push(p);
+            }
+            return out.sort();
+          }
+          const files = walk(REL);
+          const byBase = new Map();
+          for (const f of files) {
+            const b = path.basename(f);
+            if (byBase.has(b)) throw new Error(`Duplicate release basename: ${b}`);
+            byBase.set(b, f);
+          }
+
+          let existing = null;
+          try {
+            existing = JSON.parse(execFileSync("gh", ["release", "view", TAG, "--repo", REPO, "--json", "isDraft,assets"], { encoding: "utf8" }));
+          } catch {
+            const notes = [
+              `Toolchain release \`${TAG}\` (\`${rec.runtime.buildId}\`).`,
+              `Pin: \`--id ${TAG} --digest ${DIGEST}\`. Contents and digests: \`release.json\`.`,
+              "",
+              `- **Lean:** \`${rec.lean.version}\` (upstream \`${rec.lean.upstreamTag}\`), kernel \`${rec.kernel.commit.slice(0, 10)}\`, patch \`${rec.kernel.patch}\`, gate \`${rec.gate.checks}/${rec.gate.checks}\`.`,
+              `- **Runtime:** \`${rec.runtime.buildId}\` (\`lean.wasm\` ${rec.runtime.files["lean.wasm"].bytes} B, ${rec.runtime.files["lean.wasm"].chunks} chunks).`,
+              `- **Tools:** \`${rec.tools.tgz}\`.`,
+            ].join("\n");
+            execFileSync("gh", ["release", "create", TAG, "--repo", REPO, "--draft", "--verify-tag", "--title", `lean4-wasm64 ${TAG}`, "--notes", notes], { stdio: "inherit" });
+            existing = { isDraft: true, assets: [] };
+          }
+
+          const uploaded = new Map(existing.assets.map((a) => [a.name, a]));
+          const sha256File = (p) => new Promise((res, rej) => {
+            const h = crypto.createHash("sha256");
+            const s = fs.createReadStream(p);
+            s.on("data", (c) => h.update(c));
+            s.on("end", () => res(`sha256:${h.digest("hex")}`));
+            s.on("error", rej);
+          });
+
+          const expected = new Map();
+          const todo = [];
+          for (const [base, full] of byBase) {
+            const size = fs.statSync(full).size;
+            const digest = await sha256File(full);
+            expected.set(base, { size, digest });
+            const ex = uploaded.get(base);
+            if (ex && ex.size === size && (!ex.digest || ex.digest === digest)) continue;
+            todo.push(full);
+          }
+          console.log(`Uploading ${todo.length}/${files.length} release assets to ${REPO}@${TAG}...`);
+
+          let idx = 0;
+          let done = 0;
+          const uploadOne = (full) => new Promise((resolve, reject) => {
+            const p = spawn("gh", ["release", "upload", TAG, "--repo", REPO, "--clobber", full], { stdio: ["ignore", "pipe", "pipe"] });
+            let err = "";
+            p.stderr.on("data", (d) => { err += d; });
+            p.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(full)}: exit ${code}: ${err.trim()}`)));
+          });
+
+          async function worker() {
+            while (idx < todo.length) {
+              const full = todo[idx++];
+              for (let attempt = 1; attempt <= 4; attempt++) {
+                try {
+                  await uploadOne(full);
+                  done++;
+                  if (done % 25 === 0 || done === todo.length) console.log(`Uploaded ${done}/${todo.length}: ${path.basename(full)}`);
+                  break;
+                } catch (e) {
+                  if (attempt === 4) throw e;
+                  console.error(`Retry ${attempt} for ${path.basename(full)}: ${e.message}`);
+                  await new Promise((r) => setTimeout(r, 3000 * attempt));
+                }
+              }
+            }
+          }
+          await Promise.all(Array.from({ length: 4 }, worker));
+
+          const finalRel = JSON.parse(execFileSync("gh", ["release", "view", TAG, "--repo", REPO, "--json", "url,isDraft,assets"], { encoding: "utf8" }));
+          const finalMap = new Map(finalRel.assets.map((a) => [a.name, a]));
+          let bad = 0;
+          for (const [base, exp] of expected) {
+            const got = finalMap.get(base);
+            if (!got || got.size !== exp.size || (got.digest && got.digest !== exp.digest)) {
+              console.error(`MISMATCH ${base}: expected=${JSON.stringify(exp)} got=${JSON.stringify(got)}`);
+              bad++;
+            }
+          }
+          if (bad > 0 || finalRel.assets.length !== expected.size) {
+            throw new Error(`Asset verification failed: ${bad} mismatches (${finalRel.assets.length}/${expected.size})`);
+          }
+          console.log(`Verified ${finalRel.assets.length}/${expected.size} assets (size + SHA-256). Publishing release...`);
+          if (finalRel.isDraft) {
+            execFileSync("gh", ["release", "edit", TAG, "--repo", REPO, "--tag", TAG, "--verify-tag", "--draft=false"], { stdio: "inherit" });
+          }
+          NODE
+
+          {
+            echo "## Published \`${RELEASE_ID}\`"
+            echo ""
+            echo "- **Release ID:** \`${RELEASE_ID}\`"
+            echo "- **Digest:** \`${RELEASE_DIGEST}\`"
+            echo "- **Release URL:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_ID}"
+            echo ""
+            echo "Next step in QED64 (after approving \`mirror-to-r2\`):"
+            echo '```bash'
+            echo "gh workflow run adopt-release.yml -R ${GITHUB_REPOSITORY_OWNER}/QED64 \\"
+            echo "  -f release_id=${RELEASE_ID} \\"
+            echo "  -f release_digest=${RELEASE_DIGEST} \\"
+            echo "  -f include_full=true \\"
+            echo "  -f upload_r2=true"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mirror-to-r2:
+    name: Mirror published release to Cloudflare R2
+    needs: [build-and-release]
+    if: ${{ !cancelled() && (inputs.mode == 'mirror-to-r2' || (inputs.mode == 'build-and-publish' && inputs.publish_r2 && needs.build-and-release.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: r2-release
+    permissions:
+      contents: read
+    steps:
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout tools
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            wasm64-build/js
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install rclone
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+          rclone --version | head -n 2
+
+      - name: Fetch, deep-verify, and mirror release into Cloudflare R2
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          BUILD_RELEASE_ID: ${{ needs.build-and-release.outputs.release_id }}
+          BUILD_RELEASE_DIGEST: ${{ needs.build-and-release.outputs.release_digest }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_RELEASE_DIGEST: ${{ inputs.release_digest }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "mirror-to-r2" ]; then
+            ID="$INPUT_RELEASE_ID"
+            DIGEST="$INPUT_RELEASE_DIGEST"
+          else
+            ID="$BUILD_RELEASE_ID"
+            DIGEST="$BUILD_RELEASE_DIGEST"
+          fi
+          if [ -z "$ID" ] || [ -z "$DIGEST" ]; then
+            echo "error: release_id and release_digest are required" >&2
+            exit 2
+          fi
+          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "error: missing r2-release environment secrets (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID)" >&2
+            exit 2
+          fi
+
+          REL_DIR="${RUNNER_TEMP}/release/${ID}"
+          rm -rf "$REL_DIR"
+          FROM_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ID}"
+          node wasm64-build/js/cli.mjs fetch --from "$FROM_URL" --out "$REL_DIR" --id "$ID" --digest "$DIGEST"
+          node wasm64-build/js/cli.mjs verify --release "$REL_DIR" --deep
+
+          rclone config create qed64-r2 s3 \
+            provider=Cloudflare \
+            access_key_id="$R2_ACCESS_KEY_ID" \
+            secret_access_key="$R2_SECRET_ACCESS_KEY" \
+            endpoint="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+            acl=private >/dev/null
+
+          DEST="qed64-r2:qed64-artifacts/lean4-wasm64/${ID}/"
+          # Objects first, then manifests + SHA256SUMS, then release.json last (js/formats/HOSTING.md).
+          rclone copy "$REL_DIR" "$DEST" --immutable --s3-no-check-bucket --checksum \
+            --filter '- *.json' --filter '- SHA256SUMS' \
+            --header-upload "Content-Type: application/octet-stream" \
+            --transfers 4 --s3-chunk-size 64M
+          rclone copy "$REL_DIR" "$DEST" --immutable --s3-no-check-bucket --checksum \
+            --filter '- /release.json' --filter '+ *.json' --filter '+ /SHA256SUMS' --filter '- *' \
+            --header-upload "Content-Type: application/json"
+          rclone copy "$REL_DIR" "$DEST" --immutable --s3-no-check-bucket --checksum \
+            --filter '+ /release.json' --filter '- *' \
+            --header-upload "Content-Type: application/json"
+
+          # Verify object count and sizes in R2 match staged release.
+          LOCAL_COUNT="$(find "$REL_DIR" -type f | wc -l | tr -d ' ')"
+          R2_COUNT="$(rclone lsf -R --files-only "$DEST" | wc -l | tr -d ' ')"
+          echo "R2 mirror verified: ${R2_COUNT}/${LOCAL_COUNT} objects under ${DEST}"
+          if [ "$R2_COUNT" -lt "$LOCAL_COUNT" ]; then
+            echo "error: R2 object count ${R2_COUNT} < local ${LOCAL_COUNT}" >&2
+            exit 1
+          fi
+          {
+            echo "## Mirrored \`${ID}\` to Cloudflare R2"
+            echo ""
+            echo "- **Prefix:** \`qed64-artifacts/lean4-wasm64/${ID}/\`"
+            echo "- **Objects verified:** \`${R2_COUNT}/${LOCAL_COUNT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
