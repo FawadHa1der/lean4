@@ -5,6 +5,18 @@
 # gate-dir, mathlib-tree.sh, stage-release.sh) so CI, local builds, and agents
 # execute one code path.
 #
+# Multi-job layout:
+#   Every job stays well within GitHub Actions' 6-hour per-job limit on free
+#   4-vCPU / 16 GiB RAM `ubuntu-latest` runners:
+#     1. toolchain            (~3 s on GHCR hit; builds + caches Docker image)
+#     2. build-kernel         (~1.75 h: native64 stage1, wasm64 build, gate, stage2)
+#     3. build-mathlib-curated(~1.25 h: Mathlib essential + extra roots)
+#     4. build-mathlib-rest-1 (~2.5 h time-boxed resumable slice of all of Mathlib)
+#     5. build-mathlib-rest-2 (skipped if slice 1 finished, else ~2.7 h slice)
+#     6. stage-and-publish    (~25 m: finish any tail, mathlib-tree.sh, stage-release,
+#                              record + tag + upload + SHA-256-verify GitHub Release)
+#     7. mirror-to-r2         (~10 m, gated by protected `r2-release` environment)
+#
 # Security:
 #   - GitHub Release uploads use the built-in GITHUB_TOKEN (contents: write).
 #   - Toolchain image caching uses GITHUB_TOKEN (packages: write) to GHCR.
@@ -69,6 +81,7 @@ jobs:
     outputs:
       image_ref: ${{ steps.meta.outputs.image_ref }}
       local_tag: ${{ steps.meta.outputs.local_tag }}
+      base_img: ${{ steps.meta.outputs.base_img }}
     steps:
       - name: Reclaim runner disk space
         shell: bash
@@ -92,17 +105,21 @@ jobs:
         run: |
           set -euo pipefail
           LOCAL_TAG="$(grep -m1 '^IMG=' wasm64-build/build.sh | cut -d= -f2)"
-          if [ -z "$LOCAL_TAG" ]; then
-            echo "error: could not parse IMG= from wasm64-build/build.sh" >&2
+          BASE_IMG="$(awk '$1 == "FROM" { print $2; exit }' docker-wasm64/Dockerfile)"
+          if [ -z "$LOCAL_TAG" ] || [ -z "$BASE_IMG" ]; then
+            echo "error: could not parse IMG= or FROM from build.sh / Dockerfile" >&2
             exit 1
           fi
           TAG_PART="${LOCAL_TAG#*:}"
           DOCKERFILE_SHA="$(sha256sum docker-wasm64/Dockerfile | awk '{print substr($1, 1, 12)}')"
           OWNER_LOWER="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           IMAGE_REF="ghcr.io/${OWNER_LOWER}/qed64-toolchain:${TAG_PART}-${DOCKERFILE_SHA}"
-          echo "local_tag=${LOCAL_TAG}" >> "$GITHUB_OUTPUT"
-          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
-          echo "Toolchain image: ${IMAGE_REF} (local tag: ${LOCAL_TAG})"
+          {
+            echo "local_tag=${LOCAL_TAG}"
+            echo "image_ref=${IMAGE_REF}"
+            echo "base_img=${BASE_IMG}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Toolchain image: ${IMAGE_REF} (local tag: ${LOCAL_TAG}, base: ${BASE_IMG})"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -126,29 +143,33 @@ jobs:
           docker build --progress=plain -t "$IMAGE_REF" -t "$LOCAL_TAG" docker-wasm64
           docker push "$IMAGE_REF"
 
-  build-and-release:
-    name: Build, gate, stage, and publish GitHub Release
+  build-kernel:
+    name: Build native64 stage1, wasm64 runtime, gate, and native64 stage2
     needs: [toolchain]
     if: ${{ inputs.mode == 'build-and-publish' }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 360
+    timeout-minutes: 300
     permissions:
-      contents: write
+      contents: read
       packages: read
     outputs:
-      release_id: ${{ steps.stage.outputs.release_id }}
-      release_digest: ${{ steps.stage.outputs.release_digest }}
+      kernel_commit: ${{ steps.preflight.outputs.kernel_commit }}
+      expected_id: ${{ steps.preflight.outputs.expected_id }}
     steps:
-      - name: Reclaim runner disk space and add swap headroom
+      - name: Reclaim runner disk space, add swap headroom, and install host tools
         id: prep
         shell: bash
         run: |
           set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
           docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm zstd
+          llvm-nm --version | head -n 2
+          zstd --version
           TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
           if [ "$TOTAL_MB" -lt 22000 ]; then
-            echo "Adding 8 GiB swapfile for Mathlib build + packing headroom..."
+            echo "Adding 8 GiB swapfile for native64/wasm64 build headroom..."
             sudo fallocate -l 8G /swapfile-qed64
             sudo chmod 600 /swapfile-qed64
             sudo mkswap /swapfile-qed64
@@ -170,17 +191,73 @@ jobs:
           df -h / /mnt 2>/dev/null || df -h /
           free -h
 
-      - name: Checkout full repository history
+      - name: Checkout repository (fast single-branch)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          fetch-depth: 1
+          fetch-tags: false
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch branch history and release tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --no-tags origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+          else
+            git fetch --no-tags origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+          fi
+          git checkout -B "${GITHUB_REF_NAME}" "refs/remotes/origin/${GITHUB_REF_NAME}"
+          TAG_REFS=()
+          while IFS= read -r ref; do
+            [ -n "$ref" ] && TAG_REFS+=("${ref}:${ref}")
+          done < <(git ls-remote --tags --refs origin "refs/tags/v[4-9].*" "refs/tags/lean-v*" \
+            | awk '{print $2}' \
+            | grep -E '^refs/tags/(v[4-9][0-9]*\.[0-9]+\.[0-9]+|lean-v[0-9])' || true)
+          if [ "${#TAG_REFS[@]}" -gt 0 ]; then
+            git fetch --no-tags origin "${TAG_REFS[@]}"
+          fi
+          echo "Checked out ${GITHUB_REF_NAME} @ $(git rev-parse --short HEAD) with ${#TAG_REFS[@]} release tags"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Resolve kernel commit and run pre-flight release checks
+        id: preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LEAN_TAG: ${{ inputs.lean_tag }}
+        run: |
+          set -euo pipefail
+          SRC_PATHS=(src stage0 docker-wasm64 CMakeLists.txt CMakePresets.json wasm64-build/gen-exports.py)
+          KERNEL_COMMIT="$(git log -1 --format=%H HEAD -- "${SRC_PATHS[@]}")"
+          if [ -z "$KERNEL_COMMIT" ]; then
+            echo "error: could not resolve kernel commit from SRC_PATHS" >&2
+            exit 1
+          fi
+          K7="${KERNEL_COMMIT:0:7}"
+          V="${LEAN_TAG#v}"
+          EXPECTED_ID="lean-${LEAN_TAG}-${K7}"
+          PKG_VERSION="$(node -p 'require("./wasm64-build/js/package.json").version')"
+          if [ "$PKG_VERSION" != "${V}-${K7}" ]; then
+            echo "error: wasm64-build/js/package.json version is ${PKG_VERSION}, expected ${V}-${K7} (for kernel ${KERNEL_COMMIT:0:10})" >&2
+            exit 1
+          fi
+          if EXISTING_DRAFT="$(gh release view "$EXPECTED_ID" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "false" ]; then
+              echo "error: release ${EXPECTED_ID} is already published on ${GITHUB_REPOSITORY}; refusing to rebuild/overwrite" >&2
+              exit 1
+            fi
+            echo "Existing unpublished draft release ${EXPECTED_ID} detected (will be replaced on publish)"
+          fi
+          {
+            echo "kernel_commit=${KERNEL_COMMIT}"
+            echo "expected_id=${EXPECTED_ID}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pre-flight OK: kernel=${KERNEL_COMMIT:0:10}, release=${EXPECTED_ID}, tools=${PKG_VERSION}"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -199,18 +276,37 @@ jobs:
           docker pull "$IMAGE_REF"
           docker tag "$IMAGE_REF" "$LOCAL_TAG"
 
-      - name: Build native64 stage1 and wasm64 runtime
+      - name: Build native64 stage1 and wasm64 runtime at kernel commit
         shell: bash
         env:
           LEAN_TAG: ${{ inputs.lean_tag }}
           WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+          KERNEL_COMMIT: ${{ steps.preflight.outputs.kernel_commit }}
         run: |
           set -euo pipefail
           BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
           JOBS="$(nproc)"
+          QED64_NM="$(command -v llvm-nm)"
+          export QED64_NM
           mkdir -p "$BD"
+
+          # Build from KERNEL_COMMIT so BUILT-COMMIT and STAGE1-COMMIT record the
+          # kernel source commit (matching package.json and PATCHES.md), even when
+          # docs/tools/workflow commits sit on top of it.
+          git checkout --detach "$KERNEL_COMMIT"
           QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/native64.sh "$LEAN_TAG" stage1
           QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/build.sh
+          git checkout "$GITHUB_REF_NAME"
+
+          BUILT="$(tr -d ' \n\r' < "$BD/BUILT-COMMIT")"
+          if [ "$BUILT" != "$KERNEL_COMMIT" ]; then
+            echo "error: BUILT-COMMIT (${BUILT}) != KERNEL_COMMIT (${KERNEL_COMMIT})" >&2
+            exit 1
+          fi
+          python3 wasm64-build/gen-exports.py "$BD/build/stage1/lib/temp" src --check \
+            --symtab-manifest "$BD/build/stage1/lib/temp/lean_wasm_symtab.json" \
+            --archives "$BD/build/stage1/lib/lean/libInit.a" "$BD/build/stage1/lib/lean/libStd.a" "$BD/build/stage1/lib/lean/libLean.a" \
+            --nm "$QED64_NM"
 
       - name: Run kernel release gate
         shell: bash
@@ -222,7 +318,7 @@ jobs:
           BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
           bash wasm64-build/import-release.sh gate-dir "$BD"
 
-      - name: Build native64 stage2 and Mathlib tree
+      - name: Build native64 stage2
         shell: bash
         env:
           LEAN_TAG: ${{ inputs.lean_tag }}
@@ -232,10 +328,8 @@ jobs:
           BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
           JOBS="$(nproc)"
           QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/native64.sh "$LEAN_TAG" stage2
-          QED64_BUILD_DIR="$BD" JOBS="$JOBS" bash wasm64-build/mathlib-tree.sh "$LEAN_TAG"
 
-      - name: Stage and deep-verify release
-        id: stage
+      - name: Archive kernel and native64 stage2 handoff artifacts
         shell: bash
         env:
           LEAN_TAG: ${{ inputs.lean_tag }}
@@ -243,8 +337,680 @@ jobs:
         run: |
           set -euo pipefail
           BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          NAT_OUT="${RUNNER_TEMP}/handoff-native64"
+          WASM_OUT="${RUNNER_TEMP}/handoff-wasm64"
+          rm -rf "$NAT_OUT" "$WASM_OUT"
+          mkdir -p "$NAT_OUT" "$WASM_OUT"
+
+          # PAX format preserves nanosecond mtimes (required by core-pairing.py trees --after STAGE2-STAMP).
+          tar --format=posix -C "$BD" -I 'zstd -3 -T0' -cf "${NAT_OUT}/native64-stage2.tar.zst" \
+            native/NATIVE-COMMIT \
+            native/NATIVE-STAGE \
+            native/STAGE1-COMMIT \
+            native/STAGE2-PREV \
+            native/STAGE2-STAMP \
+            native/stage2/bin \
+            native/stage2/include \
+            native/stage2/share \
+            native/stage2/lib/lean
+
+          LIST="${RUNNER_TEMP}/wasm64-kernel-files.zlist"
+          (
+            cd "$BD"
+            printf '%s\0' BUILT-COMMIT PREV-STAGE GATE-PASSED gate.log
+            find build/stage1/bin \( -type f -o -type l \) -print0
+            find build/stage1/lib/lean -type f \( \
+              -name '*.olean' -o -name '*.olean.server' -o -name '*.olean.private' \
+              -o -name '*.ir' -o -name '*.ir.sig' \) -print0
+            find build/stage1/lib/temp native/stage2/lib/temp -type f -name '*.c' -print0
+          ) > "$LIST"
+          tar --format=posix -C "$BD" --null --files-from "$LIST" -I 'zstd -3 -T0' \
+            -cf "${WASM_OUT}/wasm64-kernel.tar.zst"
+          ls -lh "${NAT_OUT}/native64-stage2.tar.zst" "${WASM_OUT}/wasm64-kernel.tar.zst"
+
+      - name: Upload native64 stage2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native64-stage2-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff-native64
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload wasm64 kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm64-kernel-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff-wasm64
+          retention-days: 1
+          compression-level: 0
+
+  build-mathlib-curated:
+    name: Build Mathlib curated tiers (essential + extra)
+    needs: [toolchain, build-kernel]
+    if: ${{ inputs.mode == 'build-and-publish' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Reclaim runner disk space, add swap headroom, and install zstd
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
+          if [ "$TOTAL_MB" -lt 22000 ]; then
+            sudo fallocate -l 8G /swapfile-qed64
+            sudo chmod 600 /swapfile-qed64
+            sudo mkswap /swapfile-qed64
+            sudo swapon /swapfile-qed64
+          fi
+          ROOT_AVAIL="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+          fi
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
+            WORK_ROOT="/mnt/qed64-work"
+          else
+            WORK_ROOT="${RUNNER_TEMP}/qed64-work"
+          fi
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT"
+          echo "work_root=${WORK_ROOT}" >> "$GITHUB_OUTPUT"
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: Checkout pack root definitions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            wasm64-build/js/packs.json
+            wasm64-build/mathlib-extra-roots.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull cached toolchain image
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.toolchain.outputs.image_ref }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LOCAL_TAG"
+
+      - name: Download native64 stage2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native64-stage2-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-native64
+
+      - name: Build Mathlib essential and extra roots
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          mkdir -p "$BD/mathlib/lake-logs"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-native64/native64-stage2.tar.zst" -C "$BD"
+          rm -rf "${RUNNER_TEMP}/dl-native64"
+
+          W="$BD/mathlib"
+          ML="$W/mathlib4"
+          git clone --quiet --depth 1 --branch "$LEAN_TAG" https://github.com/leanprover-community/mathlib4 "$ML"
+          WANT="leanprover/lean4:${LEAN_TAG}"
+          HAVE="$(tr -d '[:space:]' < "$ML/lean-toolchain")"
+          if [ "$HAVE" != "$WANT" ]; then
+            echo "error: Mathlib ${LEAN_TAG} wants ${HAVE}, expected ${WANT}" >&2
+            exit 1
+          fi
+          python3 - "$ML/lakefile.lean" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
+          t = re.sub(r'(require "leanprover-community" / "proofwidgets"[^\n]*\n)(?:  with NameMap\.empty\.insert `errorOnBuild\n(?:    [^\n]*\n)+)', r'\1', s)
+          if t != s:
+              open(p, "w", encoding="utf-8").write(t)
+              print("lakefile: ProofWidgets errorOnBuild guard removed")
+          PY
+
+          MATHLIB_ROOTS="$(jq -r '.packs[] | select(.id == "mathlib-essential") | .roots | join(" ")' wasm64-build/js/packs.json)"
+          MATHLIB_EXTRA_ROOTS="$(sed -e 's/#.*//' wasm64-build/mathlib-extra-roots.txt | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+          ROOTS="${MATHLIB_ROOTS} ${MATHLIB_EXTRA_ROOTS}"
+          LAKE_GITHASH="$(cat "$BD/native/STAGE2-STAMP")"
+
+          T=4
+          RESUME=(2 1)
+          IDX=0
+          while :; do
+            LOG="$W/lake-logs/essential-extra-t${T}-$(date '+%Y%m%d-%H%M%S').log"
+            set +e
+            docker run --rm \
+              -u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home \
+              -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=${T}" -e "LEAN_GITHASH=${LAKE_GITHASH}" \
+              -e "PATH=/native/stage2/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+              -v "$BD/native/stage2:/native/stage2:ro" -v "$W:/work" -w /work/mathlib4 \
+              "$LOCAL_TAG" bash -lc "mkdir -p \"\${HOME:-/tmp}\"; export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; lean --version && lake build ${ROOTS} -q --log-level=info" 2>&1 | tee "$LOG"
+            RC="${PIPESTATUS[0]}"
+            set -e
+            if [ "$RC" -eq 0 ]; then
+              break
+            fi
+            if [ "$IDX" -lt "${#RESUME[@]}" ] && { [ "$RC" -eq 137 ] || { [ "$RC" -eq 1 ] && grep -q -F 'Lean exited with code 137' "$LOG"; }; }; then
+              T="${RESUME[$IDX]}"
+              IDX=$((IDX + 1))
+              echo "OOM detected in essential-extra; resuming at ${T} threads..."
+              continue
+            fi
+            echo "error: lake build essential-extra failed (rc ${RC})" >&2
+            exit "$RC"
+          done
+
+          OUT="${RUNNER_TEMP}/handoff-mathlib-curated"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          tar --format=posix -C "$BD" -I 'zstd -3 -T0' -cf "${OUT}/mathlib-curated.tar.zst" mathlib
+          ls -lh "${OUT}/mathlib-curated.tar.zst"
+
+      - name: Upload curated Mathlib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mathlib-curated-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff-mathlib-curated
+          retention-days: 1
+          compression-level: 0
+
+  build-mathlib-rest-1:
+    name: Build Mathlib rest (slice 1 of 2)
+    needs: [toolchain, build-kernel, build-mathlib-curated]
+    if: ${{ inputs.mode == 'build-and-publish' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rest_done: ${{ steps.slice.outputs.rest_done }}
+    steps:
+      - name: Reclaim runner disk space, add swap headroom, and install zstd
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
+          if [ "$TOTAL_MB" -lt 22000 ]; then
+            sudo fallocate -l 8G /swapfile-qed64
+            sudo chmod 600 /swapfile-qed64
+            sudo mkswap /swapfile-qed64
+            sudo swapon /swapfile-qed64
+          fi
+          ROOT_AVAIL="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+          fi
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
+            WORK_ROOT="/mnt/qed64-work"
+          else
+            WORK_ROOT="${RUNNER_TEMP}/qed64-work"
+          fi
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT"
+          echo "work_root=${WORK_ROOT}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pack root definitions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            wasm64-build/js/packs.json
+          sparse-checkout-cone-mode: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull cached toolchain image
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.toolchain.outputs.image_ref }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LOCAL_TAG"
+
+      - name: Download native64 stage2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native64-stage2-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-native64
+
+      - name: Download curated Mathlib artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mathlib-curated-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-mathlib
+
+      - name: Build Mathlib rest (time-boxed 150m resumable slice)
+        id: slice
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          mkdir -p "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-native64/native64-stage2.tar.zst" -C "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-mathlib/mathlib-curated.tar.zst" -C "$BD"
+          rm -rf "${RUNNER_TEMP}/dl-native64" "${RUNNER_TEMP}/dl-mathlib"
+
+          W="$BD/mathlib"
+          mkdir -p "$W/lake-logs"
+          REST_ROOTS="$(jq -r '(.packs[] | select(.id == "mathlib-rest") | .roots // []) | join(" ")' wasm64-build/js/packs.json)"
+          REST_DONE=false
+          if [ -z "${REST_ROOTS// /}" ]; then
+            REST_DONE=true
+          else
+            LAKE_GITHASH="$(cat "$BD/native/STAGE2-STAMP")"
+            DEADLINE=$(( $(date +%s) + 9000 ))
+            T=4
+            RESUME=(2 1)
+            IDX=0
+            while :; do
+              NOW="$(date +%s)"
+              REMAIN=$(( DEADLINE - NOW ))
+              if [ "$REMAIN" -lt 120 ]; then
+                echo "Slice 1 time budget reached; checkpointing for slice 2..."
+                break
+              fi
+              LOG="$W/lake-logs/rest-s1-t${T}-$(date '+%Y%m%d-%H%M%S').log"
+              set +e
+              docker run --rm \
+                -u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home \
+                -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=${T}" -e "LEAN_GITHASH=${LAKE_GITHASH}" \
+                -e "PATH=/native/stage2/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                -v "$BD/native/stage2:/native/stage2:ro" -v "$W:/work" -w /work/mathlib4 \
+                "$LOCAL_TAG" bash -lc "mkdir -p \"\${HOME:-/tmp}\"; export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; lean --version && timeout --signal=INT --kill-after=60s ${REMAIN}s lake build ${REST_ROOTS} -q --log-level=info" 2>&1 | tee "$LOG"
+              RC="${PIPESTATUS[0]}"
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                REST_DONE=true
+                break
+              fi
+              if [ "$RC" -eq 124 ]; then
+                echo "Slice 1 reached clean 150m checkpoint (rc 124); continuing in slice 2..."
+                break
+              fi
+              if [ "$IDX" -lt "${#RESUME[@]}" ] && { [ "$RC" -eq 137 ] || { [ "$RC" -eq 1 ] && grep -q -F 'Lean exited with code 137' "$LOG"; }; }; then
+                T="${RESUME[$IDX]}"
+                IDX=$((IDX + 1))
+                echo "OOM detected in rest slice 1; resuming at ${T} threads..."
+                continue
+              fi
+              echo "error: lake build rest slice 1 failed (rc ${RC})" >&2
+              exit "$RC"
+            done
+          fi
+
+          OUT="${RUNNER_TEMP}/handoff-mathlib-rest-1"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          tar --format=posix -C "$BD" -I 'zstd -3 -T0' -cf "${OUT}/mathlib-rest.tar.zst" mathlib
+          ls -lh "${OUT}/mathlib-rest.tar.zst"
+          echo "rest_done=${REST_DONE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Mathlib rest slice 1 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mathlib-rest-1-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff-mathlib-rest-1
+          retention-days: 1
+          compression-level: 0
+
+  build-mathlib-rest-2:
+    name: Build Mathlib rest (slice 2 of 2)
+    needs: [toolchain, build-kernel, build-mathlib-rest-1]
+    if: ${{ inputs.mode == 'build-and-publish' && needs.build-mathlib-rest-1.outputs.rest_done != 'true' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rest_done: ${{ steps.slice.outputs.rest_done }}
+    steps:
+      - name: Reclaim runner disk space, add swap headroom, and install zstd
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
+          if [ "$TOTAL_MB" -lt 22000 ]; then
+            sudo fallocate -l 8G /swapfile-qed64
+            sudo chmod 600 /swapfile-qed64
+            sudo mkswap /swapfile-qed64
+            sudo swapon /swapfile-qed64
+          fi
+          ROOT_AVAIL="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+          fi
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
+            WORK_ROOT="/mnt/qed64-work"
+          else
+            WORK_ROOT="${RUNNER_TEMP}/qed64-work"
+          fi
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT"
+          echo "work_root=${WORK_ROOT}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pack root definitions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            wasm64-build/js/packs.json
+          sparse-checkout-cone-mode: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull cached toolchain image
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.toolchain.outputs.image_ref }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LOCAL_TAG"
+
+      - name: Download native64 stage2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native64-stage2-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-native64
+
+      - name: Download Mathlib rest slice 1 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mathlib-rest-1-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-mathlib
+
+      - name: Build Mathlib rest (time-boxed 160m resumable slice)
+        id: slice
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          mkdir -p "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-native64/native64-stage2.tar.zst" -C "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-mathlib/mathlib-rest.tar.zst" -C "$BD"
+          rm -rf "${RUNNER_TEMP}/dl-native64" "${RUNNER_TEMP}/dl-mathlib"
+
+          W="$BD/mathlib"
+          mkdir -p "$W/lake-logs"
+          REST_ROOTS="$(jq -r '(.packs[] | select(.id == "mathlib-rest") | .roots // []) | join(" ")' wasm64-build/js/packs.json)"
+          REST_DONE=false
+          LAKE_GITHASH="$(cat "$BD/native/STAGE2-STAMP")"
+          DEADLINE=$(( $(date +%s) + 9600 ))
+          T=4
+          RESUME=(2 1)
+          IDX=0
+          while :; do
+            NOW="$(date +%s)"
+            REMAIN=$(( DEADLINE - NOW ))
+            if [ "$REMAIN" -lt 120 ]; then
+              echo "Slice 2 time budget reached; remaining tail will finish in stage-and-publish..."
+              break
+            fi
+            LOG="$W/lake-logs/rest-s2-t${T}-$(date '+%Y%m%d-%H%M%S').log"
+            set +e
+            docker run --rm \
+              -u "$(id -u):$(id -g)" -e HOME=/tmp/qed64-home \
+              -e LEAN_CC=/usr/bin/gcc -e "LEAN_NUM_THREADS=${T}" -e "LEAN_GITHASH=${LAKE_GITHASH}" \
+              -e "PATH=/native/stage2/bin:/emsdk/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+              -v "$BD/native/stage2:/native/stage2:ro" -v "$W:/work" -w /work/mathlib4 \
+              "$LOCAL_TAG" bash -lc "mkdir -p \"\${HOME:-/tmp}\"; export PATH=/native/stage2/bin:\$PATH; git config --global --add safe.directory '*'; lean --version && timeout --signal=INT --kill-after=60s ${REMAIN}s lake build ${REST_ROOTS} -q --log-level=info" 2>&1 | tee "$LOG"
+            RC="${PIPESTATUS[0]}"
+            set -e
+            if [ "$RC" -eq 0 ]; then
+              REST_DONE=true
+              break
+            fi
+            if [ "$RC" -eq 124 ]; then
+              echo "Slice 2 reached clean 160m checkpoint (rc 124); tail will finish in stage-and-publish..."
+              break
+            fi
+            if [ "$IDX" -lt "${#RESUME[@]}" ] && { [ "$RC" -eq 137 ] || { [ "$RC" -eq 1 ] && grep -q -F 'Lean exited with code 137' "$LOG"; }; }; then
+              T="${RESUME[$IDX]}"
+              IDX=$((IDX + 1))
+              echo "OOM detected in rest slice 2; resuming at ${T} threads..."
+              continue
+            fi
+            echo "error: lake build rest slice 2 failed (rc ${RC})" >&2
+            exit "$RC"
+          done
+
+          OUT="${RUNNER_TEMP}/handoff-mathlib-rest-2"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          tar --format=posix -C "$BD" -I 'zstd -3 -T0' -cf "${OUT}/mathlib-rest.tar.zst" mathlib
+          ls -lh "${OUT}/mathlib-rest.tar.zst"
+          echo "rest_done=${REST_DONE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Mathlib rest slice 2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mathlib-rest-2-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff-mathlib-rest-2
+          retention-days: 1
+          compression-level: 0
+
+  stage-and-publish:
+    name: Select Mathlib, stage, verify, and publish GitHub Release
+    needs: [toolchain, build-kernel, build-mathlib-rest-1, build-mathlib-rest-2]
+    if: ${{ !cancelled() && inputs.mode == 'build-and-publish' && needs.build-kernel.result == 'success' && needs.build-mathlib-rest-1.result == 'success' && (needs.build-mathlib-rest-2.result == 'success' || needs.build-mathlib-rest-2.result == 'skipped') }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: write
+      packages: read
+    outputs:
+      release_id: ${{ steps.stage.outputs.release_id }}
+      release_digest: ${{ steps.stage.outputs.release_digest }}
+    steps:
+      - name: Reclaim runner disk space, add swap headroom, and install zstd
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          TOTAL_MB="$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')"
+          if [ "$TOTAL_MB" -lt 22000 ]; then
+            sudo fallocate -l 8G /swapfile-qed64
+            sudo chmod 600 /swapfile-qed64
+            sudo mkswap /swapfile-qed64
+            sudo swapon /swapfile-qed64
+          fi
+          ROOT_AVAIL="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+          fi
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
+            WORK_ROOT="/mnt/qed64-work"
+          else
+            WORK_ROOT="${RUNNER_TEMP}/qed64-work"
+          fi
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT"
+          echo "work_root=${WORK_ROOT}" >> "$GITHUB_OUTPUT"
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: Checkout repository (fast single-branch)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch branch history and release tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --no-tags origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+          else
+            git fetch --no-tags origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+          fi
+          git checkout -B "${GITHUB_REF_NAME}" "refs/remotes/origin/${GITHUB_REF_NAME}"
+          TAG_REFS=()
+          while IFS= read -r ref; do
+            [ -n "$ref" ] && TAG_REFS+=("${ref}:${ref}")
+          done < <(git ls-remote --tags --refs origin "refs/tags/v[4-9].*" "refs/tags/lean-v*" \
+            | awk '{print $2}' \
+            | grep -E '^refs/tags/(v[4-9][0-9]*\.[0-9]+\.[0-9]+|lean-v[0-9])' || true)
+          if [ "${#TAG_REFS[@]}" -gt 0 ]; then
+            git fetch --no-tags origin "${TAG_REFS[@]}"
+          fi
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull cached toolchain image and base image digest
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.toolchain.outputs.image_ref }}
+          LOCAL_TAG: ${{ needs.toolchain.outputs.local_tag }}
+          BASE_IMG: ${{ needs.toolchain.outputs.base_img }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LOCAL_TAG"
+          # stage-release.sh records BASE_IMG's RepoDigest as part of the release identity.
+          docker pull "$BASE_IMG"
+
+      - name: Download native64 stage2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native64-stage2-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-native64
+
+      - name: Download wasm64 kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm64-kernel-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-wasm64
+
+      - name: Download Mathlib artifact (from slice 2)
+        if: ${{ needs.build-mathlib-rest-2.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mathlib-rest-2-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-mathlib
+
+      - name: Download Mathlib artifact (from slice 1)
+        if: ${{ needs.build-mathlib-rest-2.result == 'skipped' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mathlib-rest-1-${{ github.run_id }}
+          path: ${{ runner.temp }}/dl-mathlib
+
+      - name: Reassemble build directory and complete Mathlib trees
+        shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
+          mkdir -p "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-native64/native64-stage2.tar.zst" -C "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-wasm64/wasm64-kernel.tar.zst" -C "$BD"
+          tar -I zstd -xf "${RUNNER_TEMP}/dl-mathlib/mathlib-rest.tar.zst" -C "$BD"
+          rm -rf "${RUNNER_TEMP}/dl-native64" "${RUNNER_TEMP}/dl-wasm64" "${RUNNER_TEMP}/dl-mathlib"
+
+          # Finishes any remaining Mathlib tail, runs native smoke, deprecated shims,
+          # tier selection, and core-pairing freshness checks.
+          LEAN_NUM_THREADS=4 MATHLIB_RESUME_THREADS="2 1" QED64_BUILD_DIR="$BD" \
+            bash wasm64-build/mathlib-tree.sh "$LEAN_TAG"
+
+      - name: Stage and deep-verify release
+        id: stage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LEAN_TAG: ${{ inputs.lean_tag }}
+          WORK_ROOT: ${{ steps.prep.outputs.work_root }}
+          EXPECTED_ID: ${{ needs.build-kernel.outputs.expected_id }}
+          OVERWRITE_DRAFT: ${{ inputs.overwrite_unpublished_draft }}
+        run: |
+          set -euo pipefail
+          BD="${WORK_ROOT}/wasm64-lean-kernel-build-${LEAN_TAG}"
           REL_OUT="${WORK_ROOT}/wasm64-lean-kernel-release"
           mkdir -p "$REL_OUT"
+
+          # Fail closed if this release is already published; only allow replacing an
+          # unpublished draft tag locally before stage-release.sh checks refs/tags/$ID.
+          if EXISTING_DRAFT="$(gh release view "$EXPECTED_ID" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "false" ]; then
+              echo "error: release ${EXPECTED_ID} is already published on ${GITHUB_REPOSITORY}; refusing to overwrite" >&2
+              exit 1
+            fi
+            if [ "$OVERWRITE_DRAFT" = "true" ] && git rev-parse -q --verify "refs/tags/${EXPECTED_ID}" >/dev/null; then
+              echo "Removing local unpublished draft tag ${EXPECTED_ID} before staging..."
+              git tag -d "$EXPECTED_ID"
+            fi
+          fi
+
           QED64_BUILD_DIR="$BD" bash wasm64-build/stage-release.sh "$LEAN_TAG" --out "$REL_OUT"
           REL_DIR="$(find "$REL_OUT" -mindepth 1 -maxdepth 1 -type d -name "lean-${LEAN_TAG}-*" | sort | tail -n1)"
           if [ -z "$REL_DIR" ] || [ ! -f "${REL_DIR}/release.json" ]; then
@@ -442,8 +1208,8 @@ jobs:
 
   mirror-to-r2:
     name: Mirror published release to Cloudflare R2
-    needs: [build-and-release]
-    if: ${{ !cancelled() && (inputs.mode == 'test-r2' || inputs.mode == 'mirror-to-r2' || (inputs.mode == 'build-and-publish' && inputs.publish_r2 && needs.build-and-release.result == 'success')) }}
+    needs: [stage-and-publish]
+    if: ${{ !cancelled() && (inputs.mode == 'test-r2' || inputs.mode == 'mirror-to-r2' || (inputs.mode == 'build-and-publish' && inputs.publish_r2 && needs.stage-and-publish.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: r2-release
@@ -513,8 +1279,8 @@ jobs:
         shell: bash
         env:
           MODE: ${{ inputs.mode }}
-          BUILD_RELEASE_ID: ${{ needs.build-and-release.outputs.release_id }}
-          BUILD_RELEASE_DIGEST: ${{ needs.build-and-release.outputs.release_digest }}
+          BUILD_RELEASE_ID: ${{ needs.stage-and-publish.outputs.release_id }}
+          BUILD_RELEASE_DIGEST: ${{ needs.stage-and-publish.outputs.release_digest }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_RELEASE_DIGEST: ${{ inputs.release_digest }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
