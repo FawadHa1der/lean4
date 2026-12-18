@@ -200,6 +200,8 @@ jobs:
 
       - name: Fetch branch history and release tags
         shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
         run: |
           set -euo pipefail
           if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
@@ -217,7 +219,11 @@ jobs:
           if [ "${#TAG_REFS[@]}" -gt 0 ]; then
             git fetch --no-tags origin "${TAG_REFS[@]}"
           fi
-          echo "Checked out ${GITHUB_REF_NAME} @ $(git rev-parse --short HEAD) with ${#TAG_REFS[@]} release tags"
+          if ! git rev-parse -q --verify "refs/tags/${LEAN_TAG}^{commit}" >/dev/null; then
+            echo "Fetching upstream tag ${LEAN_TAG} from https://github.com/leanprover/lean4..."
+            git fetch --no-tags https://github.com/leanprover/lean4 "refs/tags/${LEAN_TAG}:refs/tags/${LEAN_TAG}"
+          fi
+          echo "Checked out ${GITHUB_REF_NAME} @ $(git rev-parse --short HEAD) with ${#TAG_REFS[@]} origin tags + ${LEAN_TAG}"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -241,11 +247,38 @@ jobs:
           K7="${KERNEL_COMMIT:0:7}"
           V="${LEAN_TAG#v}"
           EXPECTED_ID="lean-${LEAN_TAG}-${K7}"
+
+          # Fail fast on every metadata requirement checked later by native64.sh and stage-release.sh.
+          git rev-parse -q --verify "refs/tags/${LEAN_TAG}^{commit}" >/dev/null \
+            || { echo "error: upstream tag ${LEAN_TAG} is missing locally" >&2; exit 1; }
+          git merge-base --is-ancestor "refs/tags/${LEAN_TAG}^{commit}" "$KERNEL_COMMIT" \
+            || { echo "error: kernel ${KERNEL_COMMIT:0:10} does not contain ${LEAN_TAG}" >&2; exit 1; }
+          NEWEST="$(git tag --merged "$KERNEL_COMMIT" 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+          if [ "$NEWEST" != "$LEAN_TAG" ]; then
+            echo "error: newest merged stable tag on ${KERNEL_COMMIT:0:10} is '${NEWEST}', expected '${LEAN_TAG}'" >&2
+            exit 1
+          fi
+          test -f "wasm64-build/core-exports/official-${LEAN_TAG}.tsv" \
+            || { echo "error: wasm64-build/core-exports/official-${LEAN_TAG}.tsv missing" >&2; exit 1; }
           PKG_VERSION="$(node -p 'require("./wasm64-build/js/package.json").version')"
           if [ "$PKG_VERSION" != "${V}-${K7}" ]; then
             echo "error: wasm64-build/js/package.json version is ${PKG_VERSION}, expected ${V}-${K7} (for kernel ${KERNEL_COMMIT:0:10})" >&2
             exit 1
           fi
+          DOCKER_BASE="$(awk '$1 == "FROM" { print $2; exit }' docker-wasm64/Dockerfile)"
+          STAGE_BASE="$(grep -m1 '^BASE_IMG=' wasm64-build/stage-release.sh | cut -d= -f2)"
+          if [ "${DOCKER_BASE%@*}" != "$STAGE_BASE" ]; then
+            echo "error: Dockerfile FROM (${DOCKER_BASE}) != stage-release.sh BASE_IMG (${STAGE_BASE})" >&2
+            exit 1
+          fi
+          PATCH_ID="$(node --input-type=module - "./wasm64-build/js/artifact-id.mjs" "$KERNEL_COMMIT" <<'JS'
+          import { execFileSync, spawnSync } from "node:child_process";
+          const [lib, C] = process.argv.slice(2);
+          const { patchIdOf } = await import(lib);
+          const md = execFileSync("git", ["show", "HEAD:wasm64-build/PATCHES.md"], { encoding: "utf8" });
+          console.log(patchIdOf(md, (c) => spawnSync("git", ["merge-base", "--is-ancestor", c, C]).status === 0));
+          JS
+          )"
           if EXISTING_DRAFT="$(gh release view "$EXPECTED_ID" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [ "$EXISTING_DRAFT" = "false" ]; then
               echo "error: release ${EXPECTED_ID} is already published on ${GITHUB_REPOSITORY}; refusing to rebuild/overwrite" >&2
@@ -257,7 +290,7 @@ jobs:
             echo "kernel_commit=${KERNEL_COMMIT}"
             echo "expected_id=${EXPECTED_ID}"
           } >> "$GITHUB_OUTPUT"
-          echo "Pre-flight OK: kernel=${KERNEL_COMMIT:0:10}, release=${EXPECTED_ID}, tools=${PKG_VERSION}"
+          echo "Pre-flight OK: kernel=${KERNEL_COMMIT:0:10}, patch=${PATCH_ID}, tag=${LEAN_TAG}, release=${EXPECTED_ID}, tools=${PKG_VERSION}"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -895,6 +928,8 @@ jobs:
 
       - name: Fetch branch history and release tags
         shell: bash
+        env:
+          LEAN_TAG: ${{ inputs.lean_tag }}
         run: |
           set -euo pipefail
           if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
@@ -912,6 +947,11 @@ jobs:
           if [ "${#TAG_REFS[@]}" -gt 0 ]; then
             git fetch --no-tags origin "${TAG_REFS[@]}"
           fi
+          if ! git rev-parse -q --verify "refs/tags/${LEAN_TAG}^{commit}" >/dev/null; then
+            echo "Fetching upstream tag ${LEAN_TAG} from https://github.com/leanprover/lean4..."
+            git fetch --no-tags https://github.com/leanprover/lean4 "refs/tags/${LEAN_TAG}:refs/tags/${LEAN_TAG}"
+          fi
+          echo "Checked out ${GITHUB_REF_NAME} @ $(git rev-parse --short HEAD) with ${#TAG_REFS[@]} origin tags + ${LEAN_TAG}"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -1005,10 +1045,10 @@ jobs:
               echo "error: release ${EXPECTED_ID} is already published on ${GITHUB_REPOSITORY}; refusing to overwrite" >&2
               exit 1
             fi
-            if [ "$OVERWRITE_DRAFT" = "true" ] && git rev-parse -q --verify "refs/tags/${EXPECTED_ID}" >/dev/null; then
-              echo "Removing local unpublished draft tag ${EXPECTED_ID} before staging..."
-              git tag -d "$EXPECTED_ID"
-            fi
+          fi
+          if [ "$OVERWRITE_DRAFT" = "true" ] && git rev-parse -q --verify "refs/tags/${EXPECTED_ID}" >/dev/null; then
+            echo "Removing local unpublished draft tag ${EXPECTED_ID} before staging..."
+            git tag -d "$EXPECTED_ID"
           fi
 
           QED64_BUILD_DIR="$BD" bash wasm64-build/stage-release.sh "$LEAN_TAG" --out "$REL_OUT"
